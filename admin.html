@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QR 출퇴근 — 관리자 (직원 등록 · QR 발급 · 인쇄)</title>
+<!--
+  admin.html — 직원 등록 / QR 발급 / 인쇄
+  · 이 페이지는 회사 PC에서만 열고, 직원에게 배포하지 않는다.
+  · 명부와 토큰은 이 브라우저의 localStorage에만 저장된다. (서버로 보내지 않음)
+  · 라이브러리: lib/qrcode-generator.js (QR 생성, 오프라인), lib/qr-tc-core.js (공통 로직)
+-->
+<style>
+  :root{--bg:#0f1524;--card:#182135;--line:#2a3752;--fg:#eef2f8;--dim:#9aa8bf;--acc:#33d69f;--danger:#ff6b6b;--warn:#ffb545;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Noto Sans KR","Noto Sans JP",sans-serif;}
+  header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:16px 20px;border-bottom:1px solid var(--line);background:#121a2b;position:sticky;top:0;z-index:10}
+  header h1{font-size:18px;margin:0;font-weight:700}
+  header .sp{flex:1}
+  .btn{background:#1e2a42;border:1px solid var(--line);color:var(--fg);padding:8px 14px;border-radius:10px;cursor:pointer;font-size:14px}
+  .btn:hover{background:#26344f}
+  .btn.primary{background:var(--acc);color:#062018;border-color:var(--acc);font-weight:700}
+  .btn.ghost{background:transparent}
+  .btn.small{padding:4px 9px;font-size:12.5px;border-radius:7px}
+  .btn.danger{color:var(--danger)}
+  nav{display:flex;gap:6px;padding:12px 20px 0;flex-wrap:wrap}
+  nav button{background:transparent;border:1px solid transparent;border-bottom:none;color:var(--dim);padding:9px 16px;border-radius:10px 10px 0 0;cursor:pointer;font-size:14px}
+  nav button.on{background:var(--bg);border-color:var(--line);color:var(--fg);font-weight:700}
+  main{padding:18px 20px 60px}
+  section{display:none}
+  section.on{display:block}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:16px}
+  .card h2{margin:0 0 12px;font-size:15px;letter-spacing:.02em}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+  label.f{display:flex;flex-direction:column;gap:4px;font-size:12.5px;color:var(--dim)}
+  input[type=text],input[type=email],input[type=url],input[type=password],select,textarea{
+    background:#0c1526;border:1px solid var(--line);color:var(--fg);padding:9px 11px;border-radius:9px;font-size:14px;width:100%;font-family:inherit}
+  textarea{min-height:120px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+  th{color:var(--dim);font-weight:600;font-size:12.5px;white-space:nowrap}
+  td.mono,.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px}
+  .qrthumb{width:56px;height:56px;background:#fff;border-radius:6px;display:block;image-rendering:pixelated}
+  .pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;background:#213049;color:#bcd}
+  .pill.off{background:#3a2126;color:#f6a}
+  .muted{color:var(--dim);font-size:13px}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .warn{background:#3a2a12;border:1px solid #6b4a12;color:#ffd9a0;padding:10px 12px;border-radius:10px;font-size:13px;margin-bottom:14px}
+  .ok{color:var(--acc)}
+  .bad{color:var(--danger)}
+  .note{font-size:13px;color:var(--dim)}
+  .note b{color:#cdd8e8}
+
+  /* 인쇄 미리보기 / 실제 인쇄 */
+  #print-root{display:flex;flex-direction:column;gap:18px;align-items:center}
+  .page{background:#fff;color:#000;width:210mm;min-height:297mm;padding:10mm;display:grid;
+    grid-template-columns:1fr 1fr;grid-template-rows:repeat(4,1fr);gap:6mm;box-shadow:0 4px 18px rgba(0,0,0,.4)}
+  .emp-card{border:1px dashed #999;border-radius:4mm;padding:4mm;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:1.5mm}
+  .emp-card img{width:36mm;height:36mm;image-rendering:pixelated}
+  .emp-card .nm{font-size:15pt;font-weight:700;line-height:1.1}
+  .emp-card .id{font-size:8.5pt;color:#444;font-family:ui-monospace,monospace}
+  .emp-card .pin{font-size:9pt;color:#000}
+  .emp-card .lab{font-size:8pt;color:#777;letter-spacing:.1em}
+  @media print{
+    header,nav,.noprint{display:none !important}
+    body{background:#fff}
+    main{padding:0}
+    section:not(.on){display:none !important}
+    #tab-roster > .card{display:none !important}
+    #print-root{gap:0}
+    .page{box-shadow:none;width:auto;min-height:auto;padding:6mm;page-break-after:always;break-after:page}
+    .page:last-child{page-break-after:auto}
+    @page{size:A4 portrait;margin:0}
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>QR 출퇴근 — 관리자</h1>
+  <span class="muted" id="hdr-sub"></span>
+  <span class="sp"></span>
+  <button class="btn primary" id="btn-print">인쇄 / PDF 저장</button>
+</header>
+
+<nav>
+  <button data-tab="roster" class="on">직원 명부 · QR</button>
+  <button data-tab="csv">CSV · 시트</button>
+  <button data-tab="set">설정</button>
+</nav>
+
+<main>
+  <div id="weak-warn" class="warn" style="display:none">
+    이 브라우저에는 암호학적 난수(crypto.getRandomValues)가 없습니다. QR 토큰이 예측 가능해질 수 있으니
+    Chrome·Edge·Safari 최신 버전에서 열어 주세요.
+  </div>
+
+  <!-- ================= 명부 ================= -->
+  <section id="tab-roster" class="on">
+    <div class="card">
+      <h2 id="form-title">직원 추가</h2>
+      <div class="grid">
+        <label class="f">사번 <input type="text" id="f-id" placeholder="E001"></label>
+        <label class="f">이름 <input type="text" id="f-name" placeholder="山田 太郎"></label>
+        <label class="f">이메일 (打刻 알림 받을 주소) <input type="email" id="f-email" placeholder="yamada@example.com"></label>
+        <label class="f">PIN 4자리 <input type="text" id="f-pin" inputmode="numeric" maxlength="4" placeholder="1234"></label>
+        <label class="f">QR 토큰 (비우면 자동 발급) <input type="text" id="f-token" class="mono" placeholder="자동"></label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn small" id="btn-rand">PIN·토큰 새로 발급</button>
+        <label class="row muted" style="gap:6px"><input type="checkbox" id="f-active" checked> 사용</label>
+        <span class="sp" style="flex:1"></span>
+        <button class="btn primary" id="btn-save-emp">추가</button>
+        <button class="btn ghost" id="btn-cancel-emp">초기화</button>
+      </div>
+      <div class="muted" id="form-msg" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <h2 style="margin:0;flex:1">직원 명부 <span class="muted" id="cnt"></span></h2>
+        <button class="btn small" id="btn-sample">샘플 5명 넣기</button>
+        <button class="btn small" id="btn-show-pin">PIN 표시</button>
+      </div>
+      <div style="overflow:auto">
+        <table>
+          <thead><tr><th>사번</th><th>이름</th><th>이메일</th><th>PIN</th><th>QR</th><th>상태</th><th></th></tr></thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+      <p class="note" style="margin-top:10px">
+        QR에는 <b>PKL:</b> + 32자 랜덤 토큰만 들어갑니다. 이름·사번·전화번호는 QR에 넣지 않습니다.
+      </p>
+    </div>
+  </section>
+
+  <!-- ================= CSV ================= -->
+  <section id="tab-csv">
+    <div class="card">
+      <h2>① 구글 시트「직원」탭에 넣을 CSV 내려받기</h2>
+      <p class="note">
+        지금 명부(이 브라우저에 저장된 내용)를 그대로 시트에 붙일 수 있는 형식으로 만듭니다.
+        머리글: 사번, 이름, 이메일, PIN, QR토큰, 사용여부
+      </p>
+      <div class="row">
+        <button class="btn primary" id="btn-dl-roster">직원 시트용 CSV 내려받기</button>
+        <button class="btn" id="btn-copy-roster">클립보드 복사</button>
+        <button class="btn" id="btn-dl-plain">이름·사번만 (명부 CSV)</button>
+      </div>
+      <textarea id="csv-out" readonly style="margin-top:12px" placeholder="여기에 CSV가 생성됩니다"></textarea>
+    </div>
+
+    <div class="card">
+      <h2>② 명부 불러오기 (CSV)</h2>
+      <p class="note">머리글이 있으면 열 순서가 달라도 됩니다. PIN·토큰이 비어 있으면 자동 발급됩니다.</p>
+      <div class="row" style="margin-bottom:10px">
+        <input type="file" id="csv-file" accept=".csv,text/csv,text/plain">
+        <button class="btn" id="btn-import-csv">아래 붙여넣은 내용 불러오기</button>
+        <label class="row muted" style="gap:6px"><input type="checkbox" id="csv-replace" checked> 기존 명부 교체</label>
+      </div>
+      <textarea id="csv-in" placeholder="사번,이름,이메일,PIN
+E001,山田 太郎,yamada@example.com,1234"></textarea>
+      <div id="csv-msg" class="muted" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <h2>③ 백업</h2>
+      <div class="row">
+        <button class="btn" id="btn-export-json">JSON 백업 내려받기</button>
+        <input type="file" id="json-file" accept=".json,application/json">
+        <button class="btn danger" id="btn-wipe">명부 전체 삭제</button>
+      </div>
+      <p class="note">토큰이 들어 있으니 백업 파일은 공유 폴더에 두지 마세요.</p>
+    </div>
+  </section>
+
+  <!-- ================= 설정 ================= -->
+  <section id="tab-set">
+    <div class="card">
+      <h2>서버 연결</h2>
+      <label class="f">Apps Script 웹앱 URL (/exec)
+        <input type="url" id="s-url" placeholder="https://script.google.com/macros/s/.../exec">
+      </label>
+      <label class="f" style="margin-top:10px">관리자 키 (선택 · 시트에서 명부를 읽어올 때만)
+        <input type="password" id="s-key" placeholder="ADMIN_KEY">
+      </label>
+      <div class="row" style="margin-top:12px">
+        <button class="btn primary" id="btn-save-set">저장</button>
+        <button class="btn" id="btn-test">연결 테스트</button>
+        <button class="btn" id="btn-pull">시트에서 명부 가져오기</button>
+      </div>
+      <div id="set-msg" class="muted" style="margin-top:10px"></div>
+      <p class="note">
+        「시트에서 명부 가져오기」는 관리자 키가 서버에 설정되어 있어야 동작합니다(토큰이 노출되는 통로라 기본으로 잠가 둠).
+        보통은 ②에서 만든 CSV를 시트에 붙여넣는 방법을 권장합니다.
+      </p>
+    </div>
+    <div class="card">
+      <h2>이 페이지에 대해</h2>
+      <p class="note">
+        QR을 만드는 일은 전부 이 브라우저 안에서 끝납니다(오프라인 동작). 명부·토큰은 이 PC의 브라우저 저장소(localStorage)에만 남습니다.
+        다른 PC·다른 브라우저에서 열면 명부가 비어 있으니, 직원을 추가·교체할 때는 같은 PC·같은 브라우저에서 하고 JSON 백업을 받아 두세요.
+      </p>
+    </div>
+  </section>
+
+  <!-- ================= 인쇄 영역 ================= -->
+  <div class="card noprint" id="print-opts">
+    <div class="row">
+      <h2 style="margin:0;flex:1">QR 인쇄 미리보기 (A4 · 한 장에 8명)</h2>
+      <label class="row muted" style="gap:6px"><input type="checkbox" id="opt-pin"> PIN도 인쇄</label>
+      <label class="row muted" style="gap:6px"><input type="checkbox" id="opt-active"> 사용 중인 직원만</label>
+    </div>
+    <p class="note">브라우저 인쇄 대화상자에서 「PDF로 저장」을 고르면 파일로도 남길 수 있습니다. 여백 없음·배율 100%로 인쇄하세요.</p>
+  </div>
+  <div id="print-root"></div>
+</main>
+
+<script src="lib/qr-tc-core.js"></script>
+<script src="lib/qrcode-generator.js"></script>
+<script>
+(function () {
+  'use strict';
+  var LSK = { roster: 'qrtc.roster', url: 'qrtc.url', key: 'qrtc.key' };
+  var roster = [];
+  var editingId = null;
+  var showPin = false;
+
+  var $ = function (id) { return document.getElementById(id); };
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]; }); }
+  function msg(el, text, cls) { var n = $(el); n.textContent = text || ''; n.className = 'muted ' + (cls || ''); }
+
+  /* ---------------- 저장 ---------------- */
+  function load() {
+    try { roster = JSON.parse(localStorage.getItem(LSK.roster) || '[]') || []; }
+    catch (e) { roster = []; }
+    roster = roster.map(QRTC.normalizeEmployee);
+    $('s-url').value = localStorage.getItem(LSK.url) || '';
+    $('s-key').value = localStorage.getItem(LSK.key) || '';
+  }
+  function save() {
+    try { localStorage.setItem(LSK.roster, JSON.stringify(roster)); }
+    catch (e) { alert('저장 실패: ' + e); }
+  }
+
+  /* ---------------- QR 생성 ---------------- */
+  function qrCanvas(text, targetPx) {
+    var qr = qrcode(0, 'M');       // 타입 자동, 오류정정 M
+    qr.addData(text);
+    qr.make();
+    var n = qr.getModuleCount();
+    var quiet = 4;
+    var cell = Math.max(1, Math.floor((targetPx || 512) / (n + quiet * 2)));
+    var size = (n + quiet * 2) * cell;
+    var cv = document.createElement('canvas');
+    cv.width = size; cv.height = size;
+    var ctx = cv.getContext('2d');
+    if (!ctx) { return cv; }
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#000000';
+    for (var r = 0; r < n; r++) {
+      for (var c = 0; c < n; c++) {
+        if (qr.isDark(r, c)) { ctx.fillRect((c + quiet) * cell, (r + quiet) * cell, cell, cell); }
+      }
+    }
+    return cv;
+  }
+  function qrUrl(text, px) {
+    var cv = qrCanvas(text, px);
+    try { return cv.toDataURL('image/png'); } catch (e) { return ''; }
+  }
+
+  /* ---------------- 명부 테이블 ---------------- */
+  function renderTable() {
+    var tb = $('tbody');
+    tb.innerHTML = '';
+    roster.forEach(function (e, idx) {
+      var tr = document.createElement('tr');
+      var payload = QRTC.makeQrPayload(e.token);
+      tr.innerHTML =
+        '<td class="mono">' + esc(e.id) + '</td>' +
+        '<td>' + esc(e.name) + '</td>' +
+        '<td class="muted">' + esc(e.email) + '</td>' +
+        '<td class="mono">' + (showPin ? esc(e.pin) : '••••') + '</td>' +
+        '<td><img class="qrthumb" alt="QR" src="' + qrUrl(payload, 160) + '"></td>' +
+        '<td>' + (e.active ? '<span class="pill">사용</span>' : '<span class="pill off">정지</span>') + '</td>' +
+        '<td class="row"></td>';
+      var cell = tr.lastChild;
+      cell.appendChild(btn('PNG', function () { downloadPng(e); }));
+      cell.appendChild(btn('수정', function () { startEdit(e.id); }));
+      cell.appendChild(btn('토큰 재발급', function () { rotate(e.id); }));
+      cell.appendChild(btn('삭제', function () { remove(e.id); }, 'danger'));
+      tb.appendChild(tr);
+    });
+    $('cnt').textContent = roster.length ? '(' + roster.length + '명)' : '(없음)';
+    if ($('hdr-sub')) { $('hdr-sub').textContent = roster.length ? roster.length + '명 명부' : '명부 없음 — 샘플이나 CSV로 시작하세요'; }
+    renderPrint();
+  }
+  function btn(label, fn, cls) {
+    var b = document.createElement('button');
+    b.className = 'btn small ' + (cls || '');
+    b.textContent = label;
+    b.addEventListener('click', fn);
+    return b;
+  }
+
+  /* ---------------- 추가/수정 ---------------- */
+  function resetForm() {
+    editingId = null;
+    $('form-title').textContent = '직원 추가';
+    $('f-id').value = QRTC.nextEmployeeId(roster.map(function (e) { return e.id; }));
+    $('f-name').value = '';
+    $('f-email').value = '';
+    $('f-pin').value = QRTC.makePin();
+    $('f-token').value = '';
+    $('f-active').checked = true;
+    $('btn-save-emp').textContent = '추가';
+    msg('form-msg', '');
+  }
+  function startEdit(id) {
+    var e = roster.filter(function (x) { return x.id === id; })[0];
+    if (!e) { return; }
+    editingId = id;
+    $('form-title').textContent = '직원 수정 — ' + e.name;
+    $('f-id').value = e.id;
+    $('f-name').value = e.name;
+    $('f-email').value = e.email;
+    $('f-pin').value = e.pin;
+    $('f-token').value = e.token;
+    $('f-active').checked = e.active;
+    $('btn-save-emp').textContent = '수정 저장';
+    msg('form-msg', '');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  function saveEmp() {
+    var emp = QRTC.normalizeEmployee({
+      id: $('f-id').value, name: $('f-name').value, email: $('f-email').value,
+      pin: $('f-pin').value, token: $('f-token').value || QRTC.makeToken(), active: $('f-active').checked
+    });
+    var others = roster.filter(function (e) { return e.id !== editingId; });
+    var v = QRTC.validateEmployee(emp, others);
+    if (!v.ok) {
+      var m = { id: '사번을 확인하세요(중복 포함)', name: '이름을 입력하세요', email: '이메일 형식이 아닙니다', pin: 'PIN은 숫자 4자리', token: '토큰은 32자 hex(자동 발급 가능)' };
+      msg('form-msg', Object.keys(v.errors).map(function (k) { return m[k] || k; }).join(' / '), 'bad');
+      return;
+    }
+    var wasEdit = !!editingId;
+    if (wasEdit) {
+      roster = roster.map(function (e) { return e.id === editingId ? emp : e; });
+    } else {
+      roster.push(emp);
+    }
+    save(); resetForm(); renderTable();
+    msg('form-msg', wasEdit ? '수정했습니다.' : '추가했습니다.', 'ok');
+  }
+  function remove(id) {
+    var e = roster.filter(function (x) { return x.id === id; })[0];
+    if (!e) { return; }
+    if (!confirm(e.name + '(' + e.id + ') 카드를 삭제할까요? 이미 인쇄한 QR은 서버 명부에서도 지워야 무효가 됩니다.')) { return; }
+    roster = roster.filter(function (x) { return x.id !== id; });
+    save(); renderTable(); if (editingId === id) { resetForm(); }
+  }
+  function rotate(id) {
+    var e = roster.filter(function (x) { return x.id === id; })[0];
+    if (!e) { return; }
+    if (!confirm('새 토큰을 발급하면 이전 QR 카드는 쓸 수 없게 됩니다. (시트에도 새 토큰을 넣어야 함) 계속할까요?')) { return; }
+    e.token = QRTC.makeToken();
+    save(); renderTable();
+  }
+
+  function downloadPng(e) {
+    var a = document.createElement('a');
+    a.href = qrUrl(QRTC.makeQrPayload(e.token), 640);
+    a.download = 'QR_' + (e.id || 'emp') + '_' + (e.name || '').replace(/\s+/g, '') + '.png';
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+
+  /* ---------------- 인쇄 ---------------- */
+  function renderPrint() {
+    var onlyActive = $('opt-active').checked;
+    var withPin = $('opt-pin').checked;
+    var list = roster.filter(function (e) { return !onlyActive || e.active; });
+    var root = $('print-root');
+    root.innerHTML = '';
+    if (!list.length) {
+      root.innerHTML = '<p class="muted">인쇄할 직원이 없습니다.</p>';
+      return;
+    }
+    for (var i = 0; i < list.length; i += 8) {
+      var page = document.createElement('div');
+      page.className = 'page';
+      list.slice(i, i + 8).forEach(function (e) {
+        var card = document.createElement('div');
+        card.className = 'emp-card';
+        card.innerHTML =
+          '<img alt="QR" src="' + qrUrl(QRTC.makeQrPayload(e.token), 480) + '">' +
+          '<div class="nm">' + esc(e.name) + '</div>' +
+          '<div class="id">' + esc(e.id) + '</div>' +
+          (withPin ? '<div class="pin">PIN ' + esc(e.pin) + '</div>' : '') +
+          '<div class="lab">QR 打刻</div>';
+        page.appendChild(card);
+      });
+      root.appendChild(page);
+    }
+  }
+
+  /* ---------------- CSV ---------------- */
+  function download(filename, text, mime) {
+    try {
+      if (!window.URL || !window.URL.createObjectURL) { throw new Error('이 브라우저는 파일 내려받기를 지원하지 않습니다'); }
+      var blob = new Blob([text], { type: (mime || 'text/csv') + ';charset=utf-8' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a); a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+      return true;
+    } catch (e) {
+      msg('csv-msg', '내려받기 실패: ' + e.message + ' — 아래 칸의 CSV를 직접 복사하세요.', 'bad');
+      $('csv-out').value = (typeof text === 'string' ? text : '');
+      return false;
+    }
+  }
+  function stamp() {
+    var d = new Date();
+    return d.getFullYear() + ('0' + (d.getMonth() + 1)).slice(-2) + ('0' + d.getDate()).slice(-2);
+  }
+  function sheetCsv() { return QRTC.rosterToSheetCsv(roster); }
+  function importCsv(text, replace) {
+    var rows = QRTC.parseCsv(text);
+    if (!rows.length) { msg('csv-msg', '읽을 내용이 없습니다.', 'bad'); return; }
+    var parsed = QRTC.sheetRowsToRoster(rows);
+    if (!parsed.length) { msg('csv-msg', '직원 행을 찾지 못했습니다. 머리글(사번,이름,…)을 확인하세요.', 'bad'); return; }
+    if (replace) { roster = parsed; } else { roster = roster.concat(parsed); }
+    save(); renderTable();
+    msg('csv-msg', parsed.length + '명 불러왔습니다. (PIN·토큰이 비어 있던 행은 자동 발급)', 'ok');
+  }
+
+  /* ---------------- 서버 ---------------- */
+  function apiGet(query) {
+    var url = (localStorage.getItem(LSK.url) || '').trim() || $('s-url').value.trim();
+    if (!/^https?:\/\//.test(url)) { return Promise.reject(new Error('URL 없음')); }
+    if (typeof fetch !== 'function') { return Promise.reject(new Error('fetch 없음')); }
+    return fetch(url + (url.indexOf('?') >= 0 ? '&' : '?') + query)
+      .then(function (r) { return r.text(); })
+      .then(function (t) { return JSON.parse(t); });
+  }
+  function testConn() {
+    msg('set-msg', '확인 중…');
+    apiGet('action=health&t=' + Date.now()).then(function (j) {
+      if (j && j.ok) { msg('set-msg', '연결 OK · v' + (j.version || '?') + ' · 서버 시각 ' + (j.serverTimeJst || '') + ' · 직원 ' + (j.employees == null ? '?' : j.employees) + '명 / 로그 ' + (j.logRows == null ? '?' : j.logRows) + '행', 'ok'); }
+      else { msg('set-msg', '서버 응답 이상: ' + ((j && j.message) || JSON.stringify(j)), 'bad'); }
+    }).catch(function (e) {
+      msg('set-msg', '연결 실패: ' + (e && e.message ? e.message : e) + ' — (1) URL 확인 (2) 배포 액세스 "모든 사용자" (3) 이 파일을 http(s)로 열었는지 확인', 'bad');
+    });
+  }
+  function pullFromSheet() {
+    var key = $('s-key').value.trim();
+    if (!key) { msg('set-msg', '관리자 키를 입력하세요. (서버 스크립트 속성 ADMIN_KEY)', 'bad'); return; }
+    msg('set-msg', '가져오는 중…');
+    apiGet('action=employees&key=' + encodeURIComponent(key) + '&t=' + Date.now()).then(function (j) {
+      if (!j || !j.ok) { msg('set-msg', '실패: ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
+      var incoming = (j.employees || []).map(QRTC.normalizeEmployee);
+      roster = incoming; save(); renderTable();
+      msg('set-msg', incoming.length + '명을 시트에서 가져왔습니다. (이 브라우저 명부를 교체)', 'ok');
+    }).catch(function (e) { msg('set-msg', '실패: ' + (e && e.message ? e.message : e), 'bad'); });
+  }
+
+  /* ---------------- 이벤트 ---------------- */
+  document.querySelectorAll('nav button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      document.querySelectorAll('nav button').forEach(function (x) { x.classList.remove('on'); });
+      b.classList.add('on');
+      ['roster', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === b.getAttribute('data-tab')); });
+      $('print-opts').style.display = b.getAttribute('data-tab') === 'roster' ? '' : 'none';
+      $('print-root').style.display = b.getAttribute('data-tab') === 'roster' ? '' : 'none';
+    });
+  });
+
+  $('btn-save-emp').addEventListener('click', saveEmp);
+  $('btn-cancel-emp').addEventListener('click', resetForm);
+  $('btn-rand').addEventListener('click', function () {
+    $('f-pin').value = QRTC.makePin();
+    $('f-token').value = QRTC.makeToken();
+  });
+  $('btn-sample').addEventListener('click', function () {
+    if (roster.length && !confirm('샘플 5명을 추가할까요? (이름·이메일은 예시값입니다)')) { return; }
+    var existing = roster.map(function (e) { return e.id; });
+    var add = QRTC.sampleRoster().filter(function (e) { return existing.indexOf(e.id) < 0; });
+    roster = roster.concat(add);
+    save(); renderTable();
+  });
+  $('btn-show-pin').addEventListener('click', function () { showPin = !showPin; $('btn-show-pin').textContent = showPin ? 'PIN 숨기기' : 'PIN 표시'; renderTable(); });
+  $('opt-pin').addEventListener('change', renderPrint);
+  $('opt-active').addEventListener('change', renderPrint);
+  $('btn-print').addEventListener('click', function () {
+    document.querySelectorAll('nav button').forEach(function (x) { x.classList.remove('on'); });
+    document.querySelector('nav button[data-tab="roster"]').classList.add('on');
+    ['roster', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === 'roster'); });
+    $('print-opts').style.display = '';
+    $('print-root').style.display = '';
+    renderPrint();
+    setTimeout(function () { window.print(); }, 50);
+  });
+
+  $('btn-dl-roster').addEventListener('click', function () {
+    var csv = sheetCsv();
+    $('csv-out').value = csv;
+    download('직원시트_' + stamp() + '.csv', csv);
+  });
+  $('btn-copy-roster').addEventListener('click', function () {
+    var csv = sheetCsv();
+    $('csv-out').value = csv;
+    var ta = $('csv-out');
+    ta.select();
+    var done = false;
+    try { done = document.execCommand('copy'); } catch (e) { done = false; }
+    if (!done && navigator.clipboard) {
+      navigator.clipboard.writeText(csv).then(function () { msg('csv-msg', '복사했습니다.', 'ok'); }).catch(function () { msg('csv-msg', '복사 실패 — 아래 칸에서 직접 선택해 복사하세요.'); });
+      return;
+    }
+    msg('csv-msg', done ? '복사했습니다.' : '복사 실패 — 아래 칸에서 직접 선택해 복사하세요.', done ? 'ok' : 'bad');
+  });
+  $('btn-dl-plain').addEventListener('click', function () {
+    var rows = [['사번', '이름', '이메일']].concat(roster.map(function (e) { return [e.id, e.name, e.email]; }));
+    download('명부_' + stamp() + '.csv', QRTC.toCsvBom(rows));
+  });
+  $('csv-file').addEventListener('change', function (ev) {
+    var f = ev.target.files && ev.target.files[0];
+    if (!f) { return; }
+    var rd = new FileReader();
+    rd.onload = function () { importCsv(String(rd.result || ''), $('csv-replace').checked); };
+    rd.readAsText(f, 'utf-8');
+    ev.target.value = '';
+  });
+  $('btn-import-csv').addEventListener('click', function () {
+    importCsv($('csv-in').value, $('csv-replace').checked);
+  });
+  $('btn-export-json').addEventListener('click', function () {
+    download('QR출퇴근_명부_' + stamp() + '.json', JSON.stringify({ v: 1, roster: roster }, null, 2), 'application/json');
+  });
+  $('json-file').addEventListener('change', function (ev) {
+    var f = ev.target.files && ev.target.files[0];
+    if (!f) { return; }
+    var rd = new FileReader();
+    rd.onload = function () {
+      try {
+        var j = JSON.parse(String(rd.result || '{}'));
+        var list = (j && j.roster) || (Array.isArray(j) ? j : []);
+        if (!list.length) { throw new Error('roster 없음'); }
+        roster = list.map(QRTC.normalizeEmployee);
+        save(); renderTable();
+        msg('csv-msg', list.length + '명 복원했습니다.', 'ok');
+      } catch (e) { msg('csv-msg', '복원 실패: ' + e, 'bad'); }
+    };
+    rd.readAsText(f, 'utf-8');
+    ev.target.value = '';
+  });
+  $('btn-wipe').addEventListener('click', function () {
+    if (!confirm('이 브라우저의 명부를 전부 지웁니다. (시트·서버는 그대로) 계속할까요?')) { return; }
+    roster = []; save(); renderTable(); resetForm();
+  });
+
+  $('btn-save-set').addEventListener('click', function () {
+    localStorage.setItem(LSK.url, $('s-url').value.trim());
+    localStorage.setItem(LSK.key, $('s-key').value.trim());
+    msg('set-msg', '저장했습니다.', 'ok');
+  });
+  $('btn-test').addEventListener('click', testConn);
+  $('btn-pull').addEventListener('click', pullFromSheet);
+
+  /* ---------------- 시작 ---------------- */
+  function init() {
+    load();
+    if (!(window.QRTC && QRTC.hasStrongRandom())) { $('weak-warn').style.display = ''; }
+    resetForm();
+    renderTable();
+    $('hdr-sub').textContent = roster.length ? roster.length + '명 명부' : '명부 없음 — 샘플이나 CSV로 시작하세요';
+  }
+  if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', init); } else { init(); }
+})();
+</script>
+</body>
+</html>
