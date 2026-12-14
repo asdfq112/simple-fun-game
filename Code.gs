@@ -1,6 +1,6 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.0.0
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.1.0
  * ============================================================
  *  구성
  *   - Google 스프레드시트: 탭 "직원" / "打刻로그"
@@ -14,11 +14,18 @@
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
  *
+ *  v1.1.0 변경 (지윤 님 요청)
+ *   - REQUIRE_PIN: false → 태블릿이 QR만 읽으면 PIN 없이 바로 打刻된다.
+ *   - SAVE_PHOTO: false → 打刻 순간 스냅숏 사진을 더 이상 찍거나 저장하지 않는다.
+ *   - 시트 구조("직원" 6열 / "打刻로그" 7열)는 그대로다. 사진링크 칸은 빈칸으로 남는다.
+ *   - PIN 검증 코드(evaluatePin_)는 남겨 두었다. CFG.REQUIRE_PIN = true 로 되돌리면
+ *     예전처럼 PIN을 확인한다(그때는 index.html도 PIN 화면이 있는 v1.0.0을 써야 한다).
+ *
  *  설계 원칙
  *   - 시각은 항상 서버(이 스크립트)가 정하고 일본 시간(JST, UTC+9)으로 기록한다.
  *     태블릿 시계는 절대 믿지 않는다.
  *   - QR에는 개인정보를 넣지 않는다. "PKL:" + 32자 랜덤 토큰뿐.
- *   - 사진 저장·메일 발송이 실패해도 打刻 자체는 성공으로 남긴다.
+ *   - 메일 발송이 실패해도 打刻 자체는 성공으로 남긴다.
  *   - 출퇴근 구분은 "그 직원의 오늘 마지막 기록이 출근이면 퇴근, 아니면 출근" 자동 토글.
  *
  *  ⚠ 이 파일은 Apps Script에서 바로 쓰는 코드다. Node 문법검사/단위테스트는
@@ -33,8 +40,9 @@ var CFG = {
   SHEET_EMPLOYEES: '직원',
   SHEET_LOG: '打刻로그',
   PHOTO_FOLDER: 'QR출퇴근-사진',    // Drive 폴더 이름 (없으면 자동 생성)
-  SAVE_PHOTO: true,                // 打刻 순간 스냅숏 저장
+  SAVE_PHOTO: false,               // 打刻 순간 스냅숏 저장 — v1.1.0부터 기본 끔
   PHOTO_MAX_BYTES: 300 * 1024,     // 이보다 큰 사진은 저장 생략(打刻은 계속)
+  REQUIRE_PIN: false,              // false면 QR만으로 打刻 (직원 PIN 입력 없음)
   SEND_MAIL: true,                 // 본인 메일로 打刻 알림
   MAIL_SENDER_NAME: 'QR 출퇴근',
   DUP_WINDOW_SEC: 60,              // 같은 직원 60초 내 재打刻 → 중복으로 무시
@@ -42,7 +50,7 @@ var CFG = {
   PIN_FAIL_WINDOW_SEC: 600,        // 실패 횟수 집계 창 10분
   PIN_LOCK_SEC: 300,               // 잠금 5분
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
-  VERSION: '1.0.0'
+  VERSION: '1.1.0'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
@@ -209,6 +217,7 @@ function fail_(code, message, extra) {
  * ctx (실서비스에서는 realCtx_(), 테스트에서는 목):
  *   rows            직원 시트 데이터 행 배열
  *   now             Date
+ *   cfg             (선택) 설정 덮어쓰기. 없으면 전역 CFG를 쓰다.
  *   lastPunch_(id)  { ms, timeStr, kind } | null
  *   appendLog_(rec) 로그 1행 추가
  *   savePhoto_(dataUrl, info) → url | ''
@@ -218,6 +227,7 @@ function fail_(code, message, extra) {
 function handlePunch_(payload, ctx) {
   payload = payload || {};
   ctx = ctx || {};
+  var cfg = (ctx.cfg && typeof ctx.cfg === 'object') ? ctx.cfg : CFG;
   var now = (ctx.now instanceof Date) ? ctx.now : new Date(ctx.now == null ? Date.now() : ctx.now);
   var nowMs = now.getTime();
   var timeJst = formatJst_(now);
@@ -229,20 +239,23 @@ function handlePunch_(payload, ctx) {
   if (!emp) { return fail_('UNKNOWN_QR', '등록되지 않은 QR입니다.'); }
   if (!emp.active) { return fail_('INACTIVE', '사용이 중지된 카드입니다.'); }
 
-  var pinState = ctx.getPinState_ ? ctx.getPinState_(token) : null;
-  var pr = evaluatePin_(emp, payload.pin, pinState, nowMs, CFG);
-  if (ctx.setPinState_) { ctx.setPinState_(token, pr.status === 'ok' ? null : pr.state); }
-  if (pr.status === 'locked') {
-    return fail_('PIN_LOCKED', 'PIN을 여러 번 틀렸습니다. 잠시 후 다시 시도해 주세요.', { retryAfterSec: pr.retryAfterSec });
-  }
-  if (pr.status !== 'ok') {
-    return fail_('WRONG_PIN', 'PIN이 맞지 않습니다.', { remaining: pr.remaining, retryAfterSec: 0 });
+  // PIN 검증은 CFG.REQUIRE_PIN이 true일 때만 한다. (v1.1.0 기본값 false — QR만으로 打刻)
+  if (cfg.REQUIRE_PIN) {
+    var pinState = ctx.getPinState_ ? ctx.getPinState_(token) : null;
+    var pr = evaluatePin_(emp, payload.pin, pinState, nowMs, cfg);
+    if (ctx.setPinState_) { ctx.setPinState_(token, pr.status === 'ok' ? null : pr.state); }
+    if (pr.status === 'locked') {
+      return fail_('PIN_LOCKED', 'PIN을 여러 번 틀렸습니다. 잠시 후 다시 시도해 주세요.', { retryAfterSec: pr.retryAfterSec });
+    }
+    if (pr.status !== 'ok') {
+      return fail_('WRONG_PIN', 'PIN이 맞지 않습니다.', { remaining: pr.remaining, retryAfterSec: 0 });
+    }
   }
 
   var last = null;
   try { last = ctx.lastPunch_ ? ctx.lastPunch_(emp.id) : null; } catch (eLast) { last = null; }
 
-  if (isDuplicate_(last, timeJst, nowMs, CFG.DUP_WINDOW_SEC)) {
+  if (isDuplicate_(last, timeJst, nowMs, cfg.DUP_WINDOW_SEC)) {
     return {
       ok: true, duplicate: true, code: 'DUPLICATE', name: emp.name,
       kind: String(last.kind || ''), timeJst: String(last.timeStr || timeJst),
@@ -254,7 +267,7 @@ function handlePunch_(payload, ctx) {
   var warnings = [];
 
   var photoUrl = '';
-  if (payload.photo && CFG.SAVE_PHOTO) {
+  if (payload.photo && cfg.SAVE_PHOTO) {
     try { photoUrl = ctx.savePhoto_ ? (ctx.savePhoto_(payload.photo, { emp: emp, timeJst: timeJst, kind: kind }) || '') : ''; }
     catch (ePhoto) { warnings.push('photo: ' + ePhoto); }        // 사진 실패해도 打刻은 계속
   }
@@ -275,7 +288,7 @@ function handlePunch_(payload, ctx) {
   }
 
   var mailSent = false;
-  if (emp.email && CFG.SEND_MAIL && ctx.notify_) {
+  if (emp.email && cfg.SEND_MAIL && ctx.notify_) {
     try {
       mailSent = !!ctx.notify_(
         emp.email,
@@ -363,7 +376,11 @@ function withLock_(fn) {
 }
 
 function health_() {
-  var out = { ok: true, code: 'OK', version: CFG.VERSION, serverTimeJst: formatJst_(new Date()), timezone: 'Asia/Tokyo' };
+  var out = {
+    ok: true, code: 'OK', version: CFG.VERSION,
+    serverTimeJst: formatJst_(new Date()), timezone: 'Asia/Tokyo',
+    requirePin: !!CFG.REQUIRE_PIN, savePhoto: !!CFG.SAVE_PHOTO
+  };
   try {
     var emp = sheet_(CFG.SHEET_EMPLOYEES);
     var rows = Math.max(0, emp.getLastRow() - 1);
@@ -572,38 +589,80 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
+  t('설정: PIN 없이 打刻 (REQUIRE_PIN=false)', CFG.REQUIRE_PIN === false);
+  t('설정: 사진 저장 꺼짐 (SAVE_PHOTO=false)', CFG.SAVE_PHOTO === false);
   t('QR 파싱: PKL: 접두사 제거', parseQrPayload_('PKL:abcdef0123456789abcdef0123456789') === 'abcdef0123456789abcdef0123456789');
   t('QR 파싱: 이상한 문자열 거부', parseQrPayload_('hello world!') === '');
   t('출근/퇴근 토글', decideKind_('') === '출근' && decideKind_('출근') === '퇴근' && decideKind_('퇴근') === '출근');
   t('JST 변환 (UTC 2026-12-14T00:00:00Z → 09:00)', formatJst_(Date.UTC(2026, 11, 14, 0, 0, 0)) === '2026-12-14 09:00:00');
   t('JST 역변환', parseJst_('2026-12-14 09:00:00') === Date.UTC(2026, 11, 14, 0, 0, 0));
 
-  var rows = [['E001', '테스트', 'a@example.com', '1234', 'tok00000000000000000000000000001', 'TRUE']];
-  t('토큰 조회', !!employeeFromRows_(rows, 'tok00000000000000000000000000001'));
+  var TOK = 'tok00000000000000000000000000001';
+  var rows = [['E001', '테스트', 'a@example.com', '1234', TOK, 'TRUE']];
+  t('토큰 조회', !!employeeFromRows_(rows, TOK));
   t('없는 토큰', employeeFromRows_(rows, 'nope') === null);
 
   var log = [];
   var mem = {};
-  var ctx = {
-    rows: rows, now: new Date(Date.UTC(2026, 11, 14, 0, 0, 0)),
-    lastPunch_: function (id) {
-      for (var i = log.length - 1; i >= 0; i--) {
-        if (log[i].id === id) { return { ms: parseJst_(log[i].timeJst), timeStr: log[i].timeJst, kind: log[i].kind }; }
-      }
-      return null;
-    },
-    appendLog_: function (r) { log.push(r); },
-    savePhoto_: function () { return 'https://example.com/p.jpg'; },
-    notify_: function () { return true; },
-    getPinState_: function (k) { return mem[k] || null; },
-    setPinState_: function (k, v) { if (v) { mem[k] = v; } else { delete mem[k]; } }
+  var ctxOf = function (ms, cfg) {
+    return {
+      rows: rows, now: new Date(ms), cfg: cfg,
+      lastPunch_: function (id) {
+        for (var i = log.length - 1; i >= 0; i--) {
+          if (log[i].id === id) { return { ms: parseJst_(log[i].timeJst), timeStr: log[i].timeJst, kind: log[i].kind }; }
+        }
+        return null;
+      },
+      appendLog_: function (r) { log.push(r); },
+      savePhoto_: function () { return 'https://example.com/p.jpg'; },
+      notify_: function () { return true; },
+      getPinState_: function (k) { return mem[k] || null; },
+      setPinState_: function (k, v) { if (v) { mem[k] = v; } else { delete mem[k]; } }
+    };
   };
-  var r1 = handlePunch_({ qr: 'PKL:tok00000000000000000000000000001', pin: '1234', photo: 'data:image/jpeg;base64,AA==' }, ctx);
-  t('정상 打刻: 출근', r1.ok === true && r1.kind === '출근' && log.length === 1);
-  var r2 = handlePunch_({ qr: 'PKL:tok00000000000000000000000000001', pin: '1234' }, ctx);
+  var T0 = Date.UTC(2026, 11, 14, 0, 0, 0);   // JST 09:00
+
+  // --- v1.1.0 기본 모드: PIN 없이 打刻 ---
+  var r1 = handlePunch_({ qr: 'PKL:' + TOK, photo: 'data:image/jpeg;base64,AA==' }, ctxOf(T0));
+  t('PIN 없이 打刻: 출근', r1.ok === true && r1.kind === '출근' && log.length === 1);
+  t('사진 저장 꺼진 상태에서는 photoUrl 없음', r1.photoUrl === '');
+  t('응답에 직원 이름 포함', r1.name === '테스트');
+
+  var r2 = handlePunch_({ qr: 'PKL:' + TOK }, ctxOf(T0 + 10 * 1000));
   t('60초 내 중복은 기록하지 않음', r2.ok === true && r2.duplicate === true && log.length === 1);
-  var r3 = handlePunch_({ qr: 'PKL:tok00000000000000000000000000001', pin: '9999' }, ctx);
-  t('PIN 오류 거부', r3.ok === false && r3.code === 'WRONG_PIN');
+
+  var r3 = handlePunch_({ qr: 'PKL:' + TOK }, ctxOf(T0 + 5 * 3600 * 1000));
+  t('PIN 없이 打刻: 다음에는 퇴근', r3.ok === true && r3.kind === '퇴근' && log.length === 2);
+
+  // --- PIN 요구 모드 (예전 동작 복기) ---
+  var pinCfg = {
+    REQUIRE_PIN: true, SAVE_PHOTO: false, SEND_MAIL: true, DUP_WINDOW_SEC: 60,
+    PIN_MAX_FAILS: 5, PIN_FAIL_WINDOW_SEC: 600, PIN_LOCK_SEC: 300
+  };
+  var r4 = handlePunch_({ qr: 'PKL:' + TOK, pin: '9999' }, ctxOf(T0 + 6 * 3600 * 1000, pinCfg));
+  t('PIN 요구 모드: 틀린 PIN 거부', r4.ok === false && r4.code === 'WRONG_PIN');
+  var lastLocked = null;
+  for (var i = 0; i < 4; i++) {
+    lastLocked = handlePunch_({ qr: 'PKL:' + TOK, pin: '0000' }, ctxOf(T0 + 6 * 3600 * 1000 + 1000 + i, pinCfg));
+  }
+  t('PIN 요구 모드: 5회 실패 시 잠금', lastLocked.ok === false && lastLocked.code === 'PIN_LOCKED');
+  var r5 = handlePunch_({ qr: 'PKL:' + TOK, pin: '1234' }, ctxOf(T0 + 7 * 3600 * 1000, pinCfg));
+  t('PIN 요구 모드: 맞는 PIN 통과', r5.ok === true && r5.kind === '출근');
+
+  // --- 기타 거절 ---
+  var r6 = handlePunch_({ qr: 'PKL:zzzzzzzzzzzzzzzz' }, ctxOf(T0 + 8 * 3600 * 1000));
+  t('없는 QR 거부', r6.ok === false && r6.code === 'UNKNOWN_QR');
+  var r7 = handlePunch_({ qr: 'not-a-qr' }, ctxOf(T0 + 8 * 3600 * 1000));
+  t('이상한 QR 거부', r7.ok === false && r7.code === 'BAD_QR');
+
+  var inactive = [['E001', '테스트', 'a@example.com', '1234', TOK, 'FALSE']];
+  var r8 = handlePunch_({ qr: 'PKL:' + TOK }, { rows: inactive, now: new Date(T0 + 9 * 3600 * 1000), appendLog_: function () { }, lastPunch_: function () { return null; } });
+  t('사용 중지 카드 거부', r8.ok === false && r8.code === 'INACTIVE');
+
+  var brokenCtx = ctxOf(T0 + 10 * 3600 * 1000);
+  brokenCtx.appendLog_ = function () { throw new Error('sheet down'); };
+  var r9 = handlePunch_({ qr: 'PKL:' + TOK }, brokenCtx);
+  t('시트 저장 실패 처리', r9.ok === false && r9.code === 'SAVE_FAILED');
 
   Logger.log(lines.join('\n'));
   return lines.join('\n');

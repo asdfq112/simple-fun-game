@@ -78,6 +78,7 @@
 <header>
   <h1>QR 출퇴근 — 관리자</h1>
   <span class="muted" id="hdr-sub"></span>
+  <span class="muted" style="font-size:12px;opacity:.75">v1.1 · 打刻은 QR만</span>
   <span class="sp"></span>
   <button class="btn primary" id="btn-print">인쇄 / PDF 저장</button>
 </header>
@@ -102,7 +103,7 @@
         <label class="f">사번 <input type="text" id="f-id" placeholder="E001"></label>
         <label class="f">이름 <input type="text" id="f-name" placeholder="山田 太郎"></label>
         <label class="f">이메일 (打刻 알림 받을 주소) <input type="email" id="f-email" placeholder="yamada@example.com"></label>
-        <label class="f">PIN 4자리 <input type="text" id="f-pin" inputmode="numeric" maxlength="4" placeholder="1234"></label>
+        <label class="f">PIN 4자리 <span class="muted">(참고용)</span> <input type="text" id="f-pin" inputmode="numeric" maxlength="4" placeholder="1234"></label>
         <label class="f">QR 토큰 (비우면 자동 발급) <input type="text" id="f-token" class="mono" placeholder="자동"></label>
       </div>
       <div class="row" style="margin-top:12px">
@@ -129,6 +130,11 @@
       </div>
       <p class="note" style="margin-top:10px">
         QR에는 <b>PKL:</b> + 32자 랜덤 토큰만 들어갑니다. 이름·사번·전화번호는 QR에 넣지 않습니다.
+      </p>
+      <p class="note" style="margin-top:6px">
+        <b>v1.1부터 태블릿은 QR만 찍으면 바로 打刻됩니다</b>(PIN 입력·사진 촬영 없음).
+        PIN 칸은 기존 시트(직원 탭 6열) 호환을 위해 남겨 둔 값이고, 打刻에는 쓰이지 않습니다.
+        비워 두면 자동으로 채워집니다.
       </p>
     </div>
   </section>
@@ -207,7 +213,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <div class="card noprint" id="print-opts">
     <div class="row">
       <h2 style="margin:0;flex:1">QR 인쇄 미리보기 (A4 · 한 장에 8명)</h2>
-      <label class="row muted" style="gap:6px"><input type="checkbox" id="opt-pin"> PIN도 인쇄</label>
+      <label class="row muted" style="gap:6px"><input type="checkbox" id="opt-pin"> PIN도 인쇄 <span style="opacity:.7">(지금은 打刻에 안 쓰임)</span></label>
       <label class="row muted" style="gap:6px"><input type="checkbox" id="opt-active"> 사용 중인 직원만</label>
     </div>
     <p class="note">브라우저 인쇄 대화상자에서 「PDF로 저장」을 고르면 파일로도 남길 수 있습니다. 여백 없음·배율 100%로 인쇄하세요.</p>
@@ -334,12 +340,12 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   function saveEmp() {
     var emp = QRTC.normalizeEmployee({
       id: $('f-id').value, name: $('f-name').value, email: $('f-email').value,
-      pin: $('f-pin').value, token: $('f-token').value || QRTC.makeToken(), active: $('f-active').checked
+      pin: $('f-pin').value || QRTC.makePin(), token: $('f-token').value || QRTC.makeToken(), active: $('f-active').checked
     });
     var others = roster.filter(function (e) { return e.id !== editingId; });
     var v = QRTC.validateEmployee(emp, others);
     if (!v.ok) {
-      var m = { id: '사번을 확인하세요(중복 포함)', name: '이름을 입력하세요', email: '이메일 형식이 아닙니다', pin: 'PIN은 숫자 4자리', token: '토큰은 32자 hex(자동 발급 가능)' };
+      var m = { id: '사번을 확인하세요(중복 포함)', name: '이름을 입력하세요', email: '이메일 형식이 아닙니다', pin: 'PIN은 숫자 4자리(비우면 자동 발급)', token: '토큰은 32자 hex(자동 발급 가능)' };
       msg('form-msg', Object.keys(v.errors).map(function (k) { return m[k] || k; }).join(' / '), 'bad');
       return;
     }

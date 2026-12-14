@@ -8,10 +8,13 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>QR 打刻 / QR 출퇴근</title>
 <!--
-  index.html — 태블릿 키오스크 화면
+  index.html — 태블릿 키오스크 화면  v1.1.0
   · 서버: Code.gs (Google Apps Script) — 설정 화면에서 /exec URL 입력
   · 라이브러리: lib/qr-tc-core.js (공통 로직), lib/jsQR.js (QR 인식, 오프라인 동작)
   · 앱 설치 불필요. 브라우저 전체화면(키오스크)으로 띄워 쓴다.
+  · v1.1.0: 직원 PIN 입력 화면과 스냅숏 사진 촬영을 없앴다. QR을 비추면 바로 打刻.
+            카메라가 안 잡히는 기기를 위해 후면→전면→아무 카메라 순서로 자동 재시도하고,
+            실패 원인(권한 거부·카메라 없음·다른 앱 사용 중)을 화면에 함께 보여 준다.
   · 화면 문구는 아래 STRINGS 한 곳에 모아 두었다. (기본 ja, 설정에서 ko 전환)
 -->
 <style>
@@ -58,23 +61,9 @@
   @keyframes pulse{0%,100%{box-shadow:inset 0 0 0 0 rgba(51,214,159,.0)}50%{box-shadow:inset 0 0 6vmin 0 rgba(51,214,159,.22)}}
   .scan-foot{display:flex;align-items:center;justify-content:space-between;gap:2vmin;padding:1vmin 1vmin 0;}
   .scan-hint{font-size:3.4vmin;color:var(--dim);}
+  .cam-info{font-size:2.6vmin;color:#63748f;min-height:2.6vmin;text-align:center;}
+  .cam-tools{display:flex;align-items:center;gap:1.6vmin;}
   .btn-ghost{background:#1a2438;border:0.3vmin solid var(--line);color:#cdd8e8;font-size:3.4vmin;padding:2vmin 3.4vmin;border-radius:1.6vmin;}
-
-  /* ---------- PIN 화면 ---------- */
-  #scr-pin{background:radial-gradient(110% 80% at 50% 0%,#16233c 0%,#0b1220 70%);}
-  .pin-title{font-size:4.4vmin;font-weight:600;text-align:center;}
-  .pin-sub{font-size:3.2vmin;color:var(--dim);}
-  .dots{display:flex;gap:4vmin;margin:2vmin 0 1vmin;}
-  .dot{width:5.4vmin;height:5.4vmin;border-radius:50%;border:0.5vmin solid #3b4a66;transition:.12s;}
-  .dot.filled{background:var(--accent);border-color:var(--accent);transform:scale(1.06);}
-  .pad{display:grid;grid-template-columns:repeat(3,1fr);gap:1.8vmin;width:min(72vmin,86vw);}
-  .pad button{height:min(13vmin,11vh);background:var(--card);border:0.3vmin solid var(--line);border-radius:2vmin;
-    color:var(--fg);font-size:6vmin;font-weight:500;display:flex;align-items:center;justify-content:center;transition:.08s;}
-  .pad button:active{background:#1c2a44;transform:scale(.97);}
-  .pad button.wide{font-size:4vmin;}
-  .pin-msg{min-height:5vmin;font-size:3.4vmin;color:var(--danger);text-align:center;}
-  @keyframes shake{0%,100%{transform:translateX(0)}20%{transform:translateX(-2vmin)}40%{transform:translateX(2vmin)}60%{transform:translateX(-1.2vmin)}80%{transform:translateX(1.2vmin)}}
-  .shake{animation:shake .32s;}
 
   /* ---------- 결과 화면 ---------- */
   #scr-result{gap:1vh;}
@@ -85,6 +74,7 @@
   .res-name{font-size:9vmin;font-weight:600;text-align:center;line-height:1.1;}
   .res-time{font-size:22vmin;font-weight:700;font-variant-numeric:tabular-nums;line-height:1;}
   .res-note{font-size:3.4vmin;color:var(--dim);text-align:center;max-width:80vw;}
+  .res-note.small{font-size:2.9vmin;line-height:1.5;}
   .res-actions{display:flex;gap:2vmin;margin-top:2vmin;}
   .res-actions button{background:#1a2438;border:0.3vmin solid var(--line);color:#dbe4f0;font-size:3.6vmin;padding:2.4vmin 4vmin;border-radius:1.6vmin;}
   .bar{width:min(60vmin,70vw);height:.8vmin;background:#1d2942;border-radius:99px;overflow:hidden;}
@@ -112,7 +102,7 @@
   @keyframes spin{to{transform:rotate(360deg)}}
   #busy .t{font-size:4vmin;}
 
-  /* ---------- 비밀번호 입력 ---------- */
+  /* ---------- 관리 비밀번호(설정 잠금) ---------- */
   #gate{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(5,8,14,.9);z-index:60;}
   #gate.on{display:flex;}
   #gate .box{background:var(--card);border:0.3vmin solid var(--line);border-radius:2vmin;padding:4vmin;width:min(70vmin,90vw);
@@ -147,24 +137,14 @@
       <video id="video" playsinline muted autoplay></video>
       <div class="reticle"></div>
     </div>
+    <div class="cam-info" id="cam-info"></div>
     <div class="scan-foot">
       <span class="scan-hint" id="i-scan-hint">自分のQRカード</span>
-      <button class="btn-ghost" id="btn-cancel">✕</button>
+      <span class="cam-tools">
+        <button class="btn-ghost hidden" id="btn-switch-cam" aria-label="switch camera">⇄</button>
+        <button class="btn-ghost" id="btn-cancel" aria-label="cancel">✕</button>
+      </span>
     </div>
-  </section>
-
-  <!-- ===== PIN ===== -->
-  <section id="scr-pin" class="screen">
-    <div class="pin-title" id="i-pin-title">PIN 4桁</div>
-    <div class="pin-sub" id="i-pin-sub">暗証番号を入力してください</div>
-    <div class="dots" id="dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
-    <div class="pad" id="pad">
-      <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
-      <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
-      <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
-      <button data-k="back" class="wide">⌫</button><button data-k="0">0</button><button data-k="cancel" class="wide">✕</button>
-    </div>
-    <div class="pin-msg" id="pin-msg"></div>
   </section>
 
   <!-- ===== 결과 ===== -->
@@ -211,7 +191,7 @@
   <!-- ===== 송신 중 ===== -->
   <div id="busy"><div class="spin"></div><div class="t" id="i-busy">記録中…</div></div>
 
-  <!-- ===== 비밀번호 ===== -->
+  <!-- ===== 관리 비밀번호 ===== -->
   <div id="gate">
     <div class="box">
       <p id="i-gate">管理パスワード</p>
@@ -237,10 +217,6 @@
       tap: '画面をタッチ',
       scanTitle: 'QRコードをカメラにかざしてください',
       scanHint: '自分のQRカード',
-      pinTitle: 'PIN 4桁',
-      pinSub: 'あんしょう番号を入力してください',
-      pinMismatch: 'PINが違います（あと{n}回）',
-      pinLocked: '{s}秒後にもう一度',
       busy: '記録中…',
       kindIn: '出勤',
       kindOut: '退勤',
@@ -251,12 +227,18 @@
       close: '閉じる',
       netErr: '通信できませんでした。記録されていません。',
       noUrl: '管理設定でApps Script URLを入れてください。',
-      camDenied: 'カメラを使えません。ブラウザの許可を確認してください。',
+      camNoApi: 'このブラウザではカメラを使えません。httpsのURLで開いてください（file:// ではカメラが止められます）。',
+      camDenied: 'カメラの使用が許可されていません。ブラウザの許可（サイトの設定 → カメラ）を「許可」にしてください。',
+      camNone: 'この端末にカメラが見つかりません。外付けカメラをつなぐか、カメラのある端末で開いてください。',
+      camBusy: 'カメラを他のアプリが使用中です。そのアプリを閉じてから、もう一度お試しください。',
       camFail: 'カメラを起動できませんでした。',
+      camOne: 'この端末にはカメラが1台だけです。',
+      camSwitch: 'カメラを切り替え',
+      camStarting: 'カメラ準備中…',
+      camSwitched: 'カメラを切り替えました',
       unknownQr: '登録されていないQRです。',
       inactive: 'このカードは無効です。',
       badQr: 'QRを読み取れませんでした。',
-      badPin: 'PINの形式が違います。',
       saveFail: '記録を保存できませんでした。管理者に連絡してください。',
       busyServer: '混み合っています。少し待ってから。',
       generic: '記録できませんでした（{code}）',
@@ -270,7 +252,6 @@
       testFail: '接続できません: {m}',
       setNote: 'このURLは「Code.gs」をウェブアプリに公開したときの /exec URLです。アクセス範囲は「全員」にしてください。管理パスワードの初期値は 0000 です。必ず変更してください。',
       pwLabel: '管理パスワード変更',
-      pwNew: '新しいパスワード',
       pwBtn: 'パスワード変更',
       reset: '全設定を初期化',
       resetConfirm: '本当に初期化しますか？（URL・パスワードが消えます）',
@@ -279,18 +260,13 @@
       saved: '保存しました',
       pwChanged: 'パスワードを変更しました',
       cfgWarn: '設定が未完了です：管理設定(⚙)でURLを入れてください',
-      netOk: '接続OK', netBad: 'オフライン',
-      camStarting: 'カメラ準備中…'
+      netOk: '接続OK', netBad: 'オフライン'
     },
     ko: {
       brand: 'QR 출퇴근',
       tap: '화면을 터치하세요',
       scanTitle: 'QR 코드를 카메라에 비춰 주세요',
       scanHint: '본인 QR 카드',
-      pinTitle: 'PIN 4자리',
-      pinSub: '비밀번호를 입력하세요',
-      pinMismatch: 'PIN이 틀렸습니다 (남은 {n}회)',
-      pinLocked: '{s}초 후 다시 시도하세요',
       busy: '기록 중…',
       kindIn: '출근',
       kindOut: '퇴근',
@@ -301,12 +277,18 @@
       close: '닫기',
       netErr: '통신 실패 — 기록되지 않았습니다.',
       noUrl: '관리 설정에서 Apps Script URL을 입력하세요.',
-      camDenied: '카메라를 쓸 수 없습니다. 브라우저 권한을 확인하세요.',
+      camNoApi: '이 브라우저에서는 카메라를 쓸 수 없습니다. https 주소로 열어 주세요(file://에서는 카메라가 막힙니다).',
+      camDenied: '카메라 사용이 허용되지 않았습니다. 주소창 옆 사이트 설정에서 카메라를 "허용"으로 바꿔 주세요.',
+      camNone: '이 기기에서 카메라를 찾지 못했습니다. 웹캠을 연결하거나 카메라가 있는 기기에서 열어 주세요.',
+      camBusy: '다른 앱이 카메라를 쓰고 있습니다. 그 앱을 닫고 다시 시도해 주세요.',
       camFail: '카메라를 시작하지 못했습니다.',
+      camOne: '이 기기에는 카메라가 1대뿐입니다.',
+      camSwitch: '카메라 전환',
+      camStarting: '카메라 준비 중…',
+      camSwitched: '카메라를 바꿨습니다',
       unknownQr: '등록되지 않은 QR입니다.',
       inactive: '사용 중지된 카드입니다.',
       badQr: 'QR을 읽지 못했습니다.',
-      badPin: 'PIN 형식이 맞지 않습니다.',
       saveFail: '기록을 저장하지 못했습니다. 관리자에게 알려 주세요.',
       busyServer: '혼잡합니다. 잠시 후 다시 시도하세요.',
       generic: '기록하지 못했습니다 ({code})',
@@ -320,7 +302,6 @@
       testFail: '연결 실패: {m}',
       setNote: '이 URL은 Code.gs를 웹앱으로 배포했을 때의 /exec 주소입니다. 액세스 범위는 "모든 사용자"로 두세요. 관리 비밀번호 초기값은 0000이며 반드시 바꾸세요.',
       pwLabel: '관리 비밀번호 변경',
-      pwNew: '새 비밀번호',
       pwBtn: '비밀번호 변경',
       reset: '전체 설정 초기화',
       resetConfirm: '정말 초기화할까요? (URL·비밀번호가 지워집니다)',
@@ -329,33 +310,24 @@
       saved: '저장했습니다',
       pwChanged: '비밀번호를 변경했습니다',
       cfgWarn: '설정 미완료: 관리 설정(⚙)에서 URL을 입력하세요',
-      netOk: '연결 OK', netBad: '오프라인',
-      camStarting: '카메라 준비 중…'
+      netOk: '연결 OK', netBad: '오프라인'
     }
   };
 
-  var LSK = { url: 'qrtc.url', lang: 'qrtc.lang', pw: 'qrtc.adminPw' };
+  var LSK = { url: 'qrtc.url', lang: 'qrtc.lang', pw: 'qrtc.adminPw', cam: 'qrtc.cam' };
   var DEFAULT_PW = '0000';
   var IDLE_TIMEOUT_MS = 90000;     // 스캔 화면 자동 복귀
   var RESULT_MS = 3000;            // 결과 화면 유지
-  var CLIENT_MAX_FAILS = 3;        // 클라이언트 잠금 기준
-  var CLIENT_LOCK_MS = 30000;
-  var PIN_IDLE_MS = 60000;         // PIN 화면에서 60초 손이 없으면 대기화면으로
+  var CAM_TIMEOUT_MS = 12000;      // 카메라가 이 시간 안에 안 붙으면 안내
 
   var S = {
     lang: 'ja',
     url: '',
-    token: '',
-    photo: '',
-    pin: '',
-    fails: 0,
-    lockUntil: 0,
+    posting: false,
     busy: false,
     screen: 'idle',
     resultTimer: 0,
     idleTimer: 0,
-    lockTimer: 0,
-    pinTimer: 0,
     healthTimer: 0
   };
 
@@ -378,12 +350,13 @@
   function loadConfig() {
     S.url = lsGet(LSK.url, '');
     S.lang = lsGet(LSK.lang, 'ja') === 'ko' ? 'ko' : 'ja';
+    cam.deviceId = lsGet(LSK.cam, '');
   }
 
   /* ============================================================
    * 화면 전환
    * ============================================================ */
-  var SCREENS = ['scr-idle', 'scr-scan', 'scr-pin', 'scr-result', 'scr-settings'];
+  var SCREENS = ['scr-idle', 'scr-scan', 'scr-result', 'scr-settings'];
   function show(name) {
     S.screen = name;
     SCREENS.forEach(function (id) { $(id).classList.toggle('on', id === 'scr-' + name); });
@@ -412,8 +385,6 @@
     $('i-tap').textContent = T('tap');
     $('i-scan-title').textContent = T('scanTitle');
     $('i-scan-hint').textContent = T('scanHint');
-    $('i-pin-title').textContent = T('pinTitle');
-    $('i-pin-sub').textContent = T('pinSub');
     $('i-busy').textContent = T('busy');
     $('i-set-title').textContent = T('settings');
     $('i-url').textContent = T('url');
@@ -430,6 +401,7 @@
     $('btn-close').textContent = T('close');
     $('gate-ok').textContent = 'OK';
     $('gate-cancel').textContent = T('close');
+    $('btn-switch-cam').title = T('camSwitch');
     $('net-txt').textContent = $('dot').classList.contains('ok') ? T('netOk') : T('netBad');
     updateCfgWarn();
     tickClock();
@@ -443,59 +415,148 @@
 
   /* ============================================================
    * 카메라 + QR 인식
+   *   · 후면 카메라 → 전면 카메라 → 아무 카메라 순서로 시도한다.
+   *   · 사용자가 고른 카메라는 localStorage에 기억한다.
    * ============================================================ */
-  var cam = { stream: null, detector: null, raf: 0, running: false, lastAt: 0, busyDetect: false, sn: null };
-  var snapCanvas = document.createElement('canvas');
+  var cam = { stream: null, detector: null, raf: 0, running: false, lastAt: 0, busyDetect: false, deviceId: '', deviceCount: 0 };
   var workCanvas = document.createElement('canvas');
+  var camTimer = 0;
 
   function supportsBarcodeDetector() {
     return (typeof window.BarcodeDetector === 'function');
   }
 
-  function startCamera() {
-    return new Promise(function (resolve, reject) {
-      if (cam.stream) { resolve(); return; }
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { reject(new Error('no getUserMedia')); return; }
-      var constraints = { audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } };
-      navigator.mediaDevices.getUserMedia(constraints).then(function (stream) {
-        cam.stream = stream;
-        var v = $('video');
-        v.srcObject = stream;
-        var p = v.play ? v.play() : null;
-        if (p && p.catch) { p.catch(function () {}); }
-        resolve();
-      }).catch(reject);
+  function mediaSupported() {
+    return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  }
+
+  /** 이 기기의 카메라 목록 (권한 전에는 label·deviceId가 비어 있을 수 있다) */
+  function listCameras() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) { return Promise.resolve([]); }
+    return navigator.mediaDevices.enumerateDevices().then(function (list) {
+      return (list || []).filter(function (d) { return d && d.kind === 'videoinput' && d.deviceId && d.deviceId !== 'default'; });
+    }).catch(function () { return []; });
+  }
+
+  /** 시도할 제약 조건 목록 — 앞에서부터 되는 것을 쓴다 */
+  function cameraAttempts() {
+    var list = [];
+    if (cam.deviceId) {
+      list.push({ video: { deviceId: { exact: cam.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+    }
+    list.push({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+    list.push({ video: { facingMode: 'environment' } });
+    list.push({ video: { facingMode: { ideal: 'user' }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+    list.push({ video: true });
+    return list;
+  }
+
+  function openStream(attempts, index, lastErr) {
+    if (index >= attempts.length) { return Promise.reject(lastErr || new Error('no camera')); }
+    return navigator.mediaDevices.getUserMedia(attempts[index]).catch(function (err) {
+      // 권한 거부는 다른 제약으로 다시 해도 똑같이 실패한다 → 바로 알린다.
+      var n = (err && err.name) || '';
+      if (n === 'NotAllowedError' || n === 'PermissionDeniedError' || n === 'SecurityError') { throw err; }
+      return openStream(attempts, index + 1, err);
     });
+  }
+
+  function attachStream(stream) {
+    cam.stream = stream;
+    var v = $('video');
+    v.srcObject = stream;
+    v.muted = true;
+    try { v.setAttribute('playsinline', ''); } catch (e) {}
+    var p = v.play ? v.play() : null;
+    if (p && p.catch) { p.catch(function () {}); }
+    try {
+      var track = stream.getVideoTracks ? stream.getVideoTracks()[0] : null;
+      var st = track && track.getSettings ? track.getSettings() : {};
+      if (st && st.deviceId) { cam.deviceId = st.deviceId; lsSet(LSK.cam, cam.deviceId); }
+      $('cam-info').textContent = (track && track.label) ? track.label : '';
+    } catch (e) {}
+    return listCameras().then(function (devs) {
+      cam.deviceCount = devs.length || 1;
+      $('btn-switch-cam').classList.toggle('hidden', cam.deviceCount < 2);
+    }).catch(function () { $('btn-switch-cam').classList.add('hidden'); });
+  }
+
+  function startCamera() {
+    if (cam.stream) { return Promise.resolve(); }
+    if (!mediaSupported()) { return Promise.reject(new Error('no getUserMedia')); }
+    return openStream(cameraAttempts(), 0, null).then(attachStream);
   }
 
   function stopCamera() {
     cam.running = false;
+    clearTimeout(camTimer);
     if (cam.raf) { cancelAnimationFrame(cam.raf); cam.raf = 0; }
     if (cam.stream) {
       try { cam.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
       cam.stream = null;
     }
+    cam.busyDetect = false;
     var v = $('video');
     if (v) { v.srcObject = null; }
   }
 
+  function camErrorText(err) {
+    var n = (err && err.name) || '';
+    if (!mediaSupported()) {
+      return T('camNoApi');
+    }
+    var detail = (n && n !== 'Error') ? ' (' + n + ')' : '';
+    if (n === 'NotAllowedError' || n === 'PermissionDeniedError' || n === 'SecurityError') { return T('camDenied') + detail; }
+    if (n === 'NotFoundError' || n === 'DevicesNotFoundError' || n === 'OverconstrainedError') { return T('camNone') + detail; }
+    if (n === 'NotReadableError' || n === 'TrackStartError' || n === 'AbortError') { return T('camBusy') + detail; }
+    return T('camFail') + detail + (err && err.message ? ' — ' + String(err.message).slice(0, 80) : '');
+  }
+
   function beginScan() {
     if (!/^https?:\/\//.test(S.url)) { showError(T('noUrl')); return; }
+    S.posting = false;
     show('scan');
-    cam.running = true;
+    $('cam-info').textContent = T('camStarting');
+    cam.running = false;
     cam.lastAt = 0;
     if (cam.raf) { cancelAnimationFrame(cam.raf); cam.raf = 0; }
+    camTimer = setTimeout(function () {
+      if (S.screen === 'scan' && !cam.stream) { showError(T('camFail') + ' (timeout)', true); }
+    }, CAM_TIMEOUT_MS);
     startCamera().then(function () {
+      clearTimeout(camTimer);
+      if (S.screen !== 'scan') { stopCamera(); return; }
+      cam.running = true;
       if (supportsBarcodeDetector()) {
         try { cam.detector = new window.BarcodeDetector({ formats: ['qr_code'] }); } catch (e) { cam.detector = null; }
       }
       loop();
     }).catch(function (err) {
-      var name = err && err.name ? err.name : '';
-      showError(name === 'NotAllowedError' || name === 'SecurityError' ? T('camDenied') : T('camFail'));
+      clearTimeout(camTimer);
+      showError(camErrorText(err), true);
     });
     clearTimeout(S.idleTimer);
     S.idleTimer = setTimeout(function () { if (S.screen === 'scan') { stopCamera(); show('idle'); } }, IDLE_TIMEOUT_MS);
+  }
+
+  /** 전면/후면(또는 연결된 다른 카메라)으로 바꿔 다시 연다 */
+  function switchCamera() {
+    if (!mediaSupported()) { showError(camErrorText(new Error('no getUserMedia')), true); return; }
+    listCameras().then(function (devs) {
+      if (!devs.length) { return; }
+      if (devs.length < 2) { $('cam-info').textContent = T('camOne'); return; }
+      var ids = devs.map(function (d) { return d.deviceId; });
+      var at = ids.indexOf(cam.deviceId);
+      cam.deviceId = ids[(at + 1) % ids.length];
+      lsSet(LSK.cam, cam.deviceId);
+      stopCamera();
+      $('cam-info').textContent = T('camStarting');
+      startCamera().then(function () {
+        if (S.screen !== 'scan') { stopCamera(); return; }
+        cam.running = true;
+        loop();
+      }).catch(function (err) { showError(camErrorText(err), true); });
+    }).catch(function (err) { showError(camErrorText(err), true); });
   }
 
   function loop() {
@@ -531,146 +592,58 @@
     if (res && res.data) { onQrText(res.data); }
   }
 
+  /** QR을 읽었다 → PIN 없이 곧바로 서버에 打刻을 보낸다 */
   function onQrText(text) {
-    if (S.screen !== 'scan') { return; }
+    if (S.screen !== 'scan' || S.posting) { return; }
     var token = QRTC.parseQrPayload(text);
     if (!token) { return; }                         // 다른 QR은 조용히 무시
+    S.posting = true;
     cam.running = false;
     if (cam.raf) { cancelAnimationFrame(cam.raf); cam.raf = 0; }
-    S.token = token;
-    S.photo = grabSnapshot();
     stopCamera();
-    S.pin = '';
-    S.fails = 0;
-    renderDots();
-    $('pin-msg').textContent = '';
-    show('pin');
-    startPinTimeout();
     beep(880, 0.06);
-  }
-
-  /** 打刻 순간 카메라 프레임을 작은 JPEG로 (사진은 Drive에 저장됨) */
-  function grabSnapshot() {
-    try {
-      var v = $('video');
-      if (!v || !v.videoWidth) { return ''; }
-      var w = 320, h = Math.round(v.videoHeight * (320 / v.videoWidth)) || 240;
-      snapCanvas.width = w; snapCanvas.height = h;
-      var ctx = snapCanvas.getContext('2d');
-      if (!ctx) { return ''; }
-      ctx.drawImage(v, 0, 0, w, h);
-      return snapCanvas.toDataURL('image/jpeg', 0.55);
-    } catch (e) { return ''; }
+    sendPunch(token);
   }
 
   /* ============================================================
-   * PIN 입력
+   * 서버 전송 (PIN·사진 없음)
    * ============================================================ */
-  function renderDots() {
-    var dots = $('dots').children;
-    for (var i = 0; i < dots.length; i++) { dots[i].classList.toggle('filled', i < S.pin.length); }
-  }
-
-  function startPinTimeout() {
-    clearTimeout(S.pinTimer);
-    S.pinTimer = setTimeout(function () {
-      if (S.screen === 'pin' && !S.busy) { S.pin = ''; renderDots(); show('idle'); }
-    }, PIN_IDLE_MS);
-  }
-
-  function keypad(k) {
-    if (S.busy) { return; }
-    startPinTimeout();
-    if (S.lockUntil > Date.now()) { return; }
-    if (k === 'cancel') { S.pin = ''; renderDots(); show('idle'); return; }
-    if (k === 'back') { S.pin = S.pin.slice(0, -1); renderDots(); return; }
-    if (!/^[0-9]$/.test(k)) { return; }
-    if (S.pin.length >= 4) { return; }
-    S.pin += k;
-    renderDots();
-    beep(1180, 0.03);
-    if (S.pin.length === 4) { submit(); }
-  }
-
-  function clientLock(sec) {
-    S.lockUntil = Date.now() + sec * 1000;
-    clearInterval(S.lockTimer);
-    S.lockTimer = setInterval(function () {
-      var left = Math.ceil((S.lockUntil - Date.now()) / 1000);
-      if (left <= 0) { clearInterval(S.lockTimer); S.lockUntil = 0; S.fails = 0; $('pin-msg').textContent = ''; return; }
-      $('pin-msg').textContent = T('pinLocked', { s: left });
-    }, 250);
-    $('pin-msg').textContent = T('pinLocked', { s: sec });
-  }
-
-  function submit() {
-    if (S.busy) { return; }
-    clearTimeout(S.pinTimer);
-    if (!/^https?:\/\//.test(S.url)) { setBusy(false); showError(T('noUrl')); return; }
-    var pin = S.pin;
-    if (!QRTC.isPin(pin)) { $('pin-msg').textContent = T('badPin'); S.pin = ''; renderDots(); return; }
+  function sendPunch(token) {
+    if (!/^https?:\/\//.test(S.url)) { S.posting = false; showError(T('noUrl')); return; }
+    if (!hasFetch()) { S.posting = false; showError(T('netErr'), true); return; }
     setBusy(true);
     var payload = {
       action: 'punch',
-      qr: QRTC.makeQrPayload(S.token),
-      pin: pin,
-      photo: S.photo || '',
+      qr: QRTC.makeQrPayload(token),
       device: String(navigator.userAgent || '').slice(0, 170),
       ts: new Date().toISOString()
     };
     apiPost(payload).then(function (res) {
       setBusy(false);
-      handleResult(res, pin);
-    }).catch(function (err) {
+      S.posting = false;
+      handleResult(res);
+    }).catch(function () {
       setBusy(false);
-      S.pin = '';
-      renderDots();
+      S.posting = false;
       showError(T('netErr'), true);
     });
   }
 
-  function handleResult(res, pin) {
+  function handleResult(res) {
     if (res && res.ok) {
-      S.fails = 0;
-      if (res.duplicate) {
-        showDuplicate(res);
-      } else {
-        showSuccess(res);
-      }
+      if (res.duplicate) { showDuplicate(res); } else { showSuccess(res); }
       return;
     }
     var code = (res && res.code) || '';
-    if (code === 'WRONG_PIN') {
-      S.fails++;
-      S.pin = '';
-      renderDots();
-      var remain = (typeof res.remaining === 'number') ? res.remaining : (CLIENT_MAX_FAILS - S.fails);
-      $('pin-msg').textContent = T('pinMismatch', { n: Math.max(0, remain) });
-      var dots = $('dots');
-      dots.classList.add('shake');
-      setTimeout(function () { dots.classList.remove('shake'); }, 360);
-      beep(240, 0.15);
-      if (S.fails >= CLIENT_MAX_FAILS) { clientLock(30); }
-      return;
-    }
-    if (code === 'PIN_LOCKED') {
-      S.pin = '';
-      renderDots();
-      clientLock(Math.max(5, Math.min(600, res.retryAfterSec || 60)));
-      return;
-    }
-    if (code === 'UNKNOWN_QR' || code === 'BAD_QR' || code === 'INACTIVE' || code === 'SAVE_FAILED' ||
-        code === 'BUSY' || code === 'SERVER_ERROR') {
-      var msg = (code === 'UNKNOWN_QR') ? T('unknownQr')
-        : (code === 'BAD_QR') ? T('badQr')
-        : (code === 'INACTIVE') ? T('inactive')
-        : (code === 'SAVE_FAILED') ? T('saveFail')
-        : (code === 'BUSY') ? T('busyServer')
-        : T('generic', { code: code });
-      showError(msg, code !== 'SAVE_FAILED');
-      return;
-    }
-    showError(T('generic', { code: code || 'ERR' }), true);
+    var msg = (code === 'UNKNOWN_QR') ? T('unknownQr')
+      : (code === 'BAD_QR') ? T('badQr')
+      : (code === 'INACTIVE') ? T('inactive')
+      : (code === 'SAVE_FAILED') ? T('saveFail')
+      : (code === 'PIN_LOCKED' || code === 'WRONG_PIN') ? T('generic', { code: code })
+      : (code === 'BUSY') ? T('busyServer')
+      : T('generic', { code: code || 'ERR' });
+    var retryable = (code !== 'SAVE_FAILED' && code !== 'UNKNOWN_QR' && code !== 'INACTIVE');
+    showError(msg, retryable);
   }
 
   /* ============================================================
@@ -690,6 +663,7 @@
     $('r-name').textContent = (res.name || '') + (S.lang === 'ko' ? ' 님' : ' さん');
     $('r-time').textContent = String(res.timeJst || '').slice(11, 16);
     $('r-note').textContent = '';
+    $('r-note').className = 'res-note';
     $('r-actions').classList.add('hidden');
     $('r-bar').classList.remove('hidden');
     restartBar();
@@ -703,6 +677,7 @@
     $('r-kind').textContent = T('dupTitle');
     $('r-name').textContent = (res.name || '') + (S.lang === 'ko' ? ' 님' : ' さん');
     $('r-time').textContent = String(res.timeJst || '').slice(11, 16);
+    $('r-note').className = 'res-note';
     $('r-note').textContent = T('dupNote', { t: String(res.timeJst || '') });
     $('r-actions').classList.add('hidden');
     $('r-bar').classList.remove('hidden');
@@ -717,13 +692,14 @@
     $('r-kind').textContent = T('errTitle');
     $('r-name').textContent = '';
     $('r-time').textContent = '';
+    $('r-note').className = 'res-note small';
     $('r-note').textContent = msg;
     $('r-bar').classList.add('hidden');
     if (retryable) { $('r-actions').classList.remove('hidden'); }
     else { $('r-actions').classList.add('hidden'); }
     show('result');
     beep(240, 0.2);
-    scheduleIdle(retryable ? 15000 : 6000);
+    scheduleIdle(retryable ? 20000 : 6000);
   }
 
   function restartBar() {
@@ -886,11 +862,7 @@
     });
     $('btn-gear').addEventListener('click', function (ev) { ev.stopPropagation(); openGate(); });
     $('btn-cancel').addEventListener('click', function () { stopCamera(); show('idle'); });
-    $('pad').addEventListener('click', function (ev) {
-      var b = ev.target.closest ? ev.target.closest('button') : null;
-      if (!b) { return; }
-      keypad(b.getAttribute('data-k'));
-    });
+    $('btn-switch-cam').addEventListener('click', function (ev) { ev.stopPropagation(); switchCamera(); });
     $('btn-retry').addEventListener('click', function () { beginScan(); });
     $('btn-close').addEventListener('click', function () { show('idle'); });
     $('gate-ok').addEventListener('click', gateOk);
@@ -915,18 +887,15 @@
     $('btn-save-pw').addEventListener('click', savePw);
     $('btn-reset').addEventListener('click', function () {
       if (!window.confirm(T('resetConfirm'))) { return; }
-      lsDel(LSK.url); lsDel(LSK.lang); lsDel(LSK.pw);
-      S.url = ''; S.lang = 'ja';
+      lsDel(LSK.url); lsDel(LSK.lang); lsDel(LSK.pw); lsDel(LSK.cam);
+      S.url = ''; S.lang = 'ja'; cam.deviceId = '';
       $('set-url').value = ''; $('set-lang').value = 'ja'; $('set-pw').value = '';
       applyLang();
       $('set-status').textContent = T('saved');
       updateCfgWarn();
     });
     document.addEventListener('keydown', function (ev) {
-      if (S.screen !== 'pin' || S.busy) { return; }
-      if (/^[0-9]$/.test(ev.key)) { keypad(ev.key); }
-      else if (ev.key === 'Backspace') { keypad('back'); }
-      else if (ev.key === 'Escape') { keypad('cancel'); }
+      if (S.screen === 'scan' && ev.key === 'Escape') { stopCamera(); show('idle'); }
     });
   }
 
