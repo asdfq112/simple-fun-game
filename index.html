@@ -240,6 +240,7 @@
       inactive: 'このカードは無効です。',
       badQr: 'QRを読み取れませんでした。',
       saveFail: '記録を保存できませんでした。管理者に連絡してください。',
+      needServerUpdate: 'サーバー（Code.gs）がまだ古い版です。Apps Scriptで新しいバージョンを再デプロイしてください。',
       busyServer: '混み合っています。少し待ってから。',
       generic: '記録できませんでした（{code}）',
       settings: '管理設定',
@@ -290,6 +291,7 @@
       inactive: '사용 중지된 카드입니다.',
       badQr: 'QR을 읽지 못했습니다.',
       saveFail: '기록을 저장하지 못했습니다. 관리자에게 알려 주세요.',
+      needServerUpdate: '서버(Code.gs)가 아직 예전 버전입니다. Apps Script에서 새 버전으로 다시 배포해 주세요.',
       busyServer: '혼잡합니다. 잠시 후 다시 시도하세요.',
       generic: '기록하지 못했습니다 ({code})',
       settings: '관리 설정',
@@ -639,7 +641,7 @@
       : (code === 'BAD_QR') ? T('badQr')
       : (code === 'INACTIVE') ? T('inactive')
       : (code === 'SAVE_FAILED') ? T('saveFail')
-      : (code === 'PIN_LOCKED' || code === 'WRONG_PIN') ? T('generic', { code: code })
+      : (code === 'WRONG_PIN' || code === 'PIN_LOCKED') ? T('needServerUpdate')
       : (code === 'BUSY') ? T('busyServer')
       : T('generic', { code: code || 'ERR' });
     var retryable = (code !== 'SAVE_FAILED' && code !== 'UNKNOWN_QR' && code !== 'INACTIVE');
