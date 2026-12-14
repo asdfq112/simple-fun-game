@@ -1,9 +1,9 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.1.0
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.2.0
  * ============================================================
  *  구성
- *   - Google 스프레드시트: 탭 "직원" / "打刻로그"
+ *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계"
  *   - 이 스크립트를 웹앱으로 배포(실행: 나 / 액세스: 모든 사용자)하면
  *     태블릿(index.html)이 JSON으로 打刻을 보낸다.
  *
@@ -14,22 +14,29 @@
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
  *
- *  v1.1.0 변경 (지윤 님 요청)
- *   - REQUIRE_PIN: false → 태블릿이 QR만 읽으면 PIN 없이 바로 打刻된다.
- *   - SAVE_PHOTO: false → 打刻 순간 스냅숏 사진을 더 이상 찍거나 저장하지 않는다.
- *   - 시트 구조("직원" 6열 / "打刻로그" 7열)는 그대로다. 사진링크 칸은 빈칸으로 남는다.
- *   - PIN 검증 코드(evaluatePin_)는 남겨 두었다. CFG.REQUIRE_PIN = true 로 되돌리면
- *     예전처럼 PIN을 확인한다(그때는 index.html도 PIN 화면이 있는 v1.0.0을 써야 한다).
+ *  v1.2.0 변경 (지윤 님 요청)
+ *   1. 打刻로그 간소화 — '일시(JST)', '사번', '이름', '구분' 4열만 남긴다.
+ *      기기·사진링크·IP 열은 없앴다. 태블릿이 device/photo 를 보내와도 읽지 않고 버린다.
+ *   2. 근무집계 탭 추가 — 출근할 때 한 줄 열고, 퇴근할 때 그 줄의 퇴근시각·근무시간을 채운다.
+ *      자정을 넘기는 야간근무도 parseJst_ 로 밀리초 차이를 구해 정확히 계산한다.
+ *   3. 직원별 합계 탭 추가 — 사번별 총 근무횟수·총 근무시간을 수식(COUNTIFS/SUMIF)으로 자동 합산.
+ *   4. 메일은 일본어 한 줄 안내만 (이름·출근/퇴근·시각). 사번·기기·사진·IP 없음.
+ *   5. CFG.MAIL_FROM — 회사 메일 별칭이 GmailApp.getAliases() 에 있으면 그 주소로 보낸다.
+ *      (발신자가 개인 지메일로 보이지 않게 하려는 요청. 없으면 예전처럼 MailApp.)
+ *   6. 사진 저장 코드(SAVE_PHOTO·savePhoto_)는 v1.2에서 완전히 뺐다. 기록할 열이 없다.
+ *
+ *  v1.1.0 (참고)
+ *   - REQUIRE_PIN: false → QR만 읽으면 PIN 없이 바로 打刻. PIN 검증 코드는 남겨 두었다.
  *
  *  설계 원칙
  *   - 시각은 항상 서버(이 스크립트)가 정하고 일본 시간(JST, UTC+9)으로 기록한다.
  *     태블릿 시계는 절대 믿지 않는다.
  *   - QR에는 개인정보를 넣지 않는다. "PKL:" + 32자 랜덤 토큰뿐.
- *   - 메일 발송이 실패해도 打刻 자체는 성공으로 남긴다.
+ *   - 메일 발송이 실패해도 打刻 자체는 성공으로 남긴다. (집계 시트 실패도 warnings 로만 알린다)
  *   - 출퇴근 구분은 "그 직원의 오늘 마지막 기록이 출근이면 퇴근, 아니면 출근" 자동 토글.
  *
  *  ⚠ 이 파일은 Apps Script에서 바로 쓰는 코드다. Node 문법검사/단위테스트는
- *    handlePunch_ 등 순수 함수를 모킹해서 수행했다(README "검증" 참고).
+ *    handlePunch_ 등 순수 함수와 시트를 모킹해서 수행했다(README "검증" 참고).
  */
 
 /* ============================================================
@@ -39,22 +46,24 @@ var CFG = {
   SHEET_ID: '',                    // 비워 두면 "이 스크립트가 붙은 시트"를 쓴다
   SHEET_EMPLOYEES: '직원',
   SHEET_LOG: '打刻로그',
-  PHOTO_FOLDER: 'QR출퇴근-사진',    // Drive 폴더 이름 (없으면 자동 생성)
-  SAVE_PHOTO: false,               // 打刻 순간 스냅숏 저장 — v1.1.0부터 기본 끔
-  PHOTO_MAX_BYTES: 300 * 1024,     // 이보다 큰 사진은 저장 생략(打刻은 계속)
+  SHEET_WORK: '근무집계',           // v1.2 신규: 출근-퇴근 짝과 근무시간
+  SHEET_TOTAL: '직원별 합계',       // v1.2 신규: 사번별 합계
   REQUIRE_PIN: false,              // false면 QR만으로 打刻 (직원 PIN 입력 없음)
   SEND_MAIL: true,                 // 본인 메일로 打刻 알림
   MAIL_SENDER_NAME: 'QR 출퇴근',
+  MAIL_FROM: '',                   // 회사 메일 주소(별칭). 비우면 기본 발신자(시트 주인 계정)
   DUP_WINDOW_SEC: 60,              // 같은 직원 60초 내 재打刻 → 중복으로 무시
   PIN_MAX_FAILS: 5,                // 창(아래) 안에서 PIN 5회 실패 → 잠금
   PIN_FAIL_WINDOW_SEC: 600,        // 실패 횟수 집계 창 10분
   PIN_LOCK_SEC: 300,               // 잠금 5분
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
-  VERSION: '1.1.0'
+  VERSION: '1.2.0'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
-var LOG_HEADER = ['일시(JST)', '사번', '이름', '구분', '기기', '사진링크', 'IP'];
+var LOG_HEADER = ['일시(JST)', '사번', '이름', '구분'];                                   // v1.2: 4열
+var WORK_HEADER = ['근무일', '사번', '이름', '출근시각', '퇴근시각', '근무시간', '근무시간(시간)'];
+var TOTAL_HEADER = ['사번', '이름', '총 근무횟수', '총 근무시간(시간)'];
 
 /* ============================================================
  * 1. 순수 로직 (Apps Script API를 쓰지 않는다 → Node에서 단위 테스트함)
@@ -206,6 +215,53 @@ function evaluatePin_(emp, pin, state, nowMs, cfg) {
   };
 }
 
+/** 출근/퇴근 → 일본어 ('出勤' / '退勤') */
+function kindJa_(kind) {
+  var k = String(kind == null ? '' : kind).trim();
+  if (k === '출근') { return '出勤'; }
+  if (k === '퇴근') { return '退勤'; }
+  return k;
+}
+
+/** 打刻 시각 → 근무일(YYYY-MM-DD). 야간근무는 출근한 날짜를 쓴다. */
+function shiftDate_(timeJst) {
+  return String(timeJst == null ? '' : timeJst).slice(0, 10);
+}
+
+/**
+ * 출근시각·퇴근시각(JST 문자열) → 근무시간.
+ * 자정을 넘기는 야간근무도 밀리초 차이로 계산한다 (예: 22:00 → 다음날 06:00 = 8시간).
+ * 반환: { ms, minutes, text: '8시간 05분', hours: 8.08 } | null(형식 오류·역순)
+ */
+function workDuration_(inJst, outJst) {
+  var a = parseJst_(inJst);
+  var b = parseJst_(outJst);
+  if (!isFinite(a) || !isFinite(b)) { return null; }
+  var ms = b - a;
+  if (!(ms > 0)) { return null; }                     // 0분·역순은 계산하지 않는다
+  var minutes = Math.floor(ms / 60000);
+  var h = Math.floor(minutes / 60);
+  var mi = minutes % 60;
+  return {
+    ms: ms,
+    minutes: minutes,
+    text: h + '시간 ' + p2_(mi) + '분',
+    hours: Math.round(ms / 36000) / 100               // 소수 둘째 자리 (8.50)
+  };
+}
+
+/** 일본어 메일 제목 — 예: [打刻] 09:01 出勤（山田 太郎） */
+function mailSubject_(kind, timeJst, name) {
+  return '[打刻] ' + String(timeJst == null ? '' : timeJst).slice(11, 16) + ' ' +
+    kindJa_(kind) + '（' + String(name == null ? '' : name) + '）';
+}
+
+/** 일본어 메일 본문 — 이름·출근/퇴근·시각만. 사번·기기·사진·IP 없음. */
+function mailBody_(kind, timeJst, name) {
+  return String(name == null ? '' : name) + ' 様\n\n' +
+    String(timeJst == null ? '' : timeJst) + ' (JST) に「' + kindJa_(kind) + '」として記録されました。';
+}
+
 function fail_(code, message, extra) {
   var o = { ok: false, code: code, message: message };
   if (extra) { for (var k in extra) { if (extra.hasOwnProperty(k)) { o[k] = extra[k]; } } }
@@ -219,8 +275,9 @@ function fail_(code, message, extra) {
  *   now             Date
  *   cfg             (선택) 설정 덮어쓰기. 없으면 전역 CFG를 쓰다.
  *   lastPunch_(id)  { ms, timeStr, kind } | null
- *   appendLog_(rec) 로그 1행 추가
- *   savePhoto_(dataUrl, info) → url | ''
+ *   appendLog_(rec) 로그 1행 추가 (4열)
+ *   appendShift_(rec)        근무집계에 출근 줄 열기
+ *   closeShift_(rec)         근무집계에서 짝 찾아 퇴근시각·근무시간 채우기 → { matched, hours }
  *   notify_(to, subject, body) → boolean
  *   getPinState_(token) / setPinState_(token, state|null)
  */
@@ -259,27 +316,19 @@ function handlePunch_(payload, ctx) {
     return {
       ok: true, duplicate: true, code: 'DUPLICATE', name: emp.name,
       kind: String(last.kind || ''), timeJst: String(last.timeStr || timeJst),
-      photoUrl: '', mailSent: false, message: '이미 기록되어 있습니다.'
+      mailSent: false, message: '이미 기록되어 있습니다.'
     };
   }
 
   var kind = decideKind_(last && last.kind);
   var warnings = [];
 
-  var photoUrl = '';
-  if (payload.photo && cfg.SAVE_PHOTO) {
-    try { photoUrl = ctx.savePhoto_ ? (ctx.savePhoto_(payload.photo, { emp: emp, timeJst: timeJst, kind: kind }) || '') : ''; }
-    catch (ePhoto) { warnings.push('photo: ' + ePhoto); }        // 사진 실패해도 打刻은 계속
-  }
-
+  // v1.2: 打刻로그는 4열만. device·photo·ip 는 받아도 저장하지 않는다.
   var rec = {
     timeJst: timeJst,
     id: emp.id,
     name: emp.name,
-    kind: kind,
-    device: String(payload.device == null ? '' : payload.device).slice(0, 180),
-    photoUrl: photoUrl,
-    ip: String(payload.ip == null ? '' : payload.ip).slice(0, 60)
+    kind: kind
   };
   try {
     if (ctx.appendLog_) { ctx.appendLog_(rec); }
@@ -287,24 +336,34 @@ function handlePunch_(payload, ctx) {
     return fail_('SAVE_FAILED', '기록 저장에 실패했습니다. 관리자에게 알려 주세요.');
   }
 
+  // 근무집계: 출근 → 새 줄, 퇴근 → 짝이 되는 미퇴근 줄 마감 (실패해도 打刻은 성공)
+  var hours = null;
+  var paired = null;
+  try {
+    if (kind === '출근') {
+      if (ctx.appendShift_) { ctx.appendShift_(rec); paired = 'opened'; }
+    } else if (ctx.closeShift_) {
+      var closed = ctx.closeShift_(rec) || {};
+      paired = closed.matched ? 'closed' : 'orphan';
+      hours = closed.matched ? (closed.hours == null ? null : closed.hours) : null;
+    }
+  } catch (eShift) {
+    warnings.push('shift: ' + eShift);
+  }
+  if (paired === 'orphan') { warnings.push('shift: 짝이 되는 출근 기록이 없어 퇴근만 기록했습니다.'); }
+
   var mailSent = false;
   if (emp.email && cfg.SEND_MAIL && ctx.notify_) {
     try {
-      mailSent = !!ctx.notify_(
-        emp.email,
-        '[打刻] ' + timeJst.slice(11, 16) + ' ' + kind,
-        emp.name + ' 님\n\n' + timeJst + ' (JST) 에 ' + kind + ' 으로 기록되었습니다.\n' +
-        '사번: ' + emp.id + '\n기기: ' + rec.device + '\n' +
-        (photoUrl ? '사진: ' + photoUrl + '\n' : '') +
-        '\n본인이 打刻하지 않았다면 회사 관리자에게 바로 알려 주세요.'
-      );
+      mailSent = !!ctx.notify_(emp.email, mailSubject_(kind, timeJst, emp.name), mailBody_(kind, timeJst, emp.name));
     } catch (eMail) { warnings.push('mail: ' + eMail); }          // 메일 실패해도 打刻은 계속
   }
 
   return {
     ok: true, duplicate: false, code: 'OK',
-    name: emp.name, kind: kind, timeJst: timeJst,
-    photoUrl: photoUrl, mailSent: mailSent, warnings: warnings,
+    name: emp.name, kind: kind, kindJa: kindJa_(kind), timeJst: timeJst,
+    workDate: shiftDate_(timeJst), hours: hours,
+    mailSent: mailSent, warnings: warnings,
     message: emp.name + ' ' + timeJst.slice(11, 16) + ' ' + kind
   };
 }
@@ -379,14 +438,14 @@ function health_() {
   var out = {
     ok: true, code: 'OK', version: CFG.VERSION,
     serverTimeJst: formatJst_(new Date()), timezone: 'Asia/Tokyo',
-    requirePin: !!CFG.REQUIRE_PIN, savePhoto: !!CFG.SAVE_PHOTO
+    requirePin: !!CFG.REQUIRE_PIN, savePhoto: false,
+    mailFrom: !!String(CFG.MAIL_FROM || '').trim()
   };
   try {
     var emp = sheet_(CFG.SHEET_EMPLOYEES);
-    var rows = Math.max(0, emp.getLastRow() - 1);
-    out.employees = rows;
-    var log = sheet_(CFG.SHEET_LOG);
-    out.logRows = Math.max(0, log.getLastRow() - 1);
+    out.employees = Math.max(0, emp.getLastRow() - 1);
+    out.logRows = Math.max(0, sheet_(CFG.SHEET_LOG).getLastRow() - 1);
+    out.workRows = Math.max(0, sheet_(CFG.SHEET_WORK).getLastRow() - 1);
   } catch (e) {
     out.ok = false; out.code = 'SHEET_ERROR'; out.message = String(e);
   }
@@ -423,7 +482,7 @@ function employeesApi_(p) {
 }
 
 /* ============================================================
- * 3. Apps Script 연결부 (시트·드라이브·메일)
+ * 3. Apps Script 연결부 (시트·메일)
  * ============================================================ */
 
 function ss_() {
@@ -471,38 +530,42 @@ function lastPunchFor_(empId) {
   return null;
 }
 
+/** 打刻로그 1행 (v1.2: 4열 고정) */
 function appendLog_(rec) {
-  sheet_(CFG.SHEET_LOG).appendRow([
-    rec.timeJst, rec.id, rec.name, rec.kind, rec.device, rec.photoUrl, rec.ip || ''
-  ]);
+  sheet_(CFG.SHEET_LOG).appendRow([rec.timeJst, rec.id, rec.name, rec.kind]);
 }
 
-var PHOTO_FOLDER_CACHE_ = null;
-function photoFolder_() {
-  if (PHOTO_FOLDER_CACHE_) { return PHOTO_FOLDER_CACHE_; }
-  var it = DriveApp.getFoldersByName(CFG.PHOTO_FOLDER);
-  PHOTO_FOLDER_CACHE_ = it.hasNext() ? it.next() : DriveApp.createFolder(CFG.PHOTO_FOLDER);
-  return PHOTO_FOLDER_CACHE_;
+/** 근무집계: 출근 줄 열기 */
+function appendShift_(rec) {
+  sheet_(CFG.SHEET_WORK).appendRow([shiftDate_(rec.timeJst), rec.id, rec.name, rec.timeJst, '', '', '']);
 }
 
-function savePhoto_(dataUrl, info) {
-  if (!CFG.SAVE_PHOTO || !dataUrl) { return ''; }
-  var m = /^data:image\/(jpeg|jpg|png);base64,([A-Za-z0-9+\/=]+)$/.exec(String(dataUrl));
-  if (!m) { return ''; }
-  var bin = Utilities.base64Decode(m[2]);
-  if (bin.length > CFG.PHOTO_MAX_BYTES) { return ''; }
-  var ext = (m[1] === 'png') ? 'png' : 'jpg';
-  var mime = (ext === 'png') ? 'image/png' : 'image/jpeg';
-  var stamp = String((info && info.timeJst) || formatJst_(new Date())).replace(/[-: ]/g, '');
-  var name = stamp + '_' + String((info && info.emp && info.emp.id) || 'NA') + '.' + ext;
-  var file = photoFolder_().createFile(Utilities.newBlob(bin, mime, name));
-  return file.getUrl();
-}
-
-function sendMail_(to, subject, body) {
-  if (!CFG.SEND_MAIL || !to) { return false; }
-  MailApp.sendEmail({ to: to, subject: subject, body: body, name: CFG.MAIL_SENDER_NAME });
-  return true;
+/**
+ * 근무집계: 그 직원의 "퇴근시각이 비어 있는" 가장 마지막 출근 줄을 찾아 마감한다.
+ * 찾으면 { matched: true, row, hours } · 없으면 퇴근만 새 줄로 남기고 { matched: false, orphan: true }
+ */
+function closeShift_(rec) {
+  var sh = sheet_(CFG.SHEET_WORK);
+  var last = sh.getLastRow();
+  if (last >= 2) {
+    var start = Math.max(2, last - 1999);              // 최근 2000줄만 본다
+    var vals = sh.getRange(start, 1, last - start + 1, WORK_HEADER.length).getValues();
+    var want = String(rec.id == null ? '' : rec.id).trim();
+    for (var i = vals.length - 1; i >= 0; i--) {
+      var r = vals[i] || [];
+      if (String(r[1] == null ? '' : r[1]).trim() !== want) { continue; }
+      var out = r[4];
+      var outStr = (out instanceof Date) ? formatJst_(out) : String(out == null ? '' : out).trim();
+      if (outStr) { continue; }                        // 이미 마감된 줄
+      var inStr = cellToJstString_(r[3]);
+      var d = workDuration_(inStr, rec.timeJst);
+      var row = start + i;
+      sh.getRange(row, 5, 1, 3).setValues([[rec.timeJst, d ? d.text : '', d ? d.hours : '']]);
+      return { matched: true, row: row, hours: d ? d.hours : null };
+    }
+  }
+  sh.appendRow([shiftDate_(rec.timeJst), rec.id, rec.name, '', rec.timeJst, '', '']);
+  return { matched: false, orphan: true };
 }
 
 function getPinState_(token) {
@@ -521,13 +584,36 @@ function setPinState_(token, state) {
   } catch (e) { /* 잠금 저장 실패는 打刻을 막지 않는다 */ }
 }
 
+/**
+ * 메일 발송. CFG.MAIL_FROM 이 GmailApp 별칭에 있으면 그 주소로 보낸다.
+ * 별칭이 없거나 GmailApp 을 못 쓰면 예전처럼 MailApp (발신자 = 시트 주인 계정).
+ */
+function sendMail_(to, subject, body) {
+  if (!CFG.SEND_MAIL || !to) { return false; }
+  var from = String(CFG.MAIL_FROM || '').trim();
+  if (from) {
+    try {
+      var aliases = GmailApp.getAliases() || [];
+      for (var i = 0; i < aliases.length; i++) {
+        if (String(aliases[i] == null ? '' : aliases[i]).toLowerCase() === from.toLowerCase()) {
+          GmailApp.sendEmail(to, subject, body, { name: CFG.MAIL_SENDER_NAME, from: from });
+          return true;
+        }
+      }
+    } catch (eAlias) { /* 별칭 조회 실패 → 아래 기본 발신자로 */ }
+  }
+  MailApp.sendEmail({ to: to, subject: subject, body: body, name: CFG.MAIL_SENDER_NAME });
+  return true;
+}
+
 function realCtx_() {
   return {
     rows: readEmployeeRows_(),
     now: new Date(),
     lastPunch_: lastPunchFor_,
     appendLog_: appendLog_,
-    savePhoto_: savePhoto_,
+    appendShift_: appendShift_,
+    closeShift_: closeShift_,
     notify_: sendMail_,
     getPinState_: getPinState_,
     setPinState_: setPinState_
@@ -535,13 +621,14 @@ function realCtx_() {
 }
 
 /* ============================================================
- * 4. 최초 준비 (편집기에서 한 번만 실행)
+ * 4. 최초 준비 (편집기에서 한 번만 실행 — v1.1 시트에서 올 때도 이걸 다시)
  * ============================================================ */
 
 function setup() {
   var ss = ss_();
   try { ss.setSpreadsheetTimeZone('Asia/Tokyo'); } catch (e) {}
 
+  // --- 직원 탭 ---
   var emp = ss.getSheetByName(CFG.SHEET_EMPLOYEES);
   if (!emp) { emp = ss.insertSheet(CFG.SHEET_EMPLOYEES); }
   if (emp.getLastRow() === 0) {
@@ -558,19 +645,102 @@ function setup() {
   emp.getRange('A2:F').setNumberFormat('@');       // 사번/토큰이 숫자·날짜로 변형되지 않게
   emp.setFrozenRows(1);
 
+  // --- 打刻로그 탭 (v1.2: 4열 / v1.1의 7열이면 머리글·잔여 열 정리) ---
   var log = ss.getSheetByName(CFG.SHEET_LOG);
   if (!log) { log = ss.insertSheet(CFG.SHEET_LOG); }
+  var migrated = false;
   if (log.getLastRow() === 0) {
     log.getRange(1, 1, 1, LOG_HEADER.length).setValues([LOG_HEADER]);
+  } else {
+    var width = Math.max(LOG_HEADER.length, log.getLastColumn());
+    var old = log.getRange(1, 1, 1, width).getValues()[0] || [];
+    for (var c = 0; c < width; c++) {
+      var cell = String(old[c] == null ? '' : old[c]).trim();
+      var want = c < LOG_HEADER.length ? LOG_HEADER[c] : '';
+      if (cell !== want) { migrated = true; }
+    }
+    if (migrated) {
+      log.getRange(1, 1, 1, LOG_HEADER.length).setValues([LOG_HEADER]);
+      if (log.getLastColumn() > LOG_HEADER.length) {
+        log.getRange(1, LOG_HEADER.length + 1, Math.max(1, log.getMaxRows()), log.getLastColumn() - LOG_HEADER.length).clearContent();
+      }
+    }
   }
   log.getRange(1, 1, 1, LOG_HEADER.length).setFontWeight('bold').setBackground('#eeeeee');
   log.getRange('A2:A').setNumberFormat('@');        // 일시를 문자열 그대로 보존
-  log.getRange('G2:G').setNumberFormat('@');
   log.setFrozenRows(1);
 
-  var msg = '준비 완료. 직원 ' + Math.max(0, emp.getLastRow() - 1) + '명, 로그 ' + Math.max(0, log.getLastRow() - 1) + '행.';
+  // --- 근무집계 탭 (v1.2 신규) ---
+  var work = ss.getSheetByName(CFG.SHEET_WORK);
+  if (!work) { work = ss.insertSheet(CFG.SHEET_WORK); }
+  if (work.getLastRow() === 0) {
+    work.getRange(1, 1, 1, WORK_HEADER.length).setValues([WORK_HEADER]);
+  }
+  work.getRange(1, 1, 1, WORK_HEADER.length).setFontWeight('bold').setBackground('#eeeeee');
+  work.getRange('A2:B').setNumberFormat('@');       // 근무일·사번 글자 그대로
+  work.getRange('D2:F').setNumberFormat('@');       // 출근/퇴근시각·근무시간 글자 그대로
+  work.getRange('G2:G').setNumberFormat('0.00');    // 근무시간(시간) 소수 둘째 자리
+  work.setFrozenRows(1);
+
+  // --- 직원별 합계 탭 (v1.2 신규, 수식) ---
+  var totalRows = syncTotals_(ss);
+
+  var msg = '준비 완료. 직원 ' + Math.max(0, emp.getLastRow() - 1) + '명, 로그 ' + Math.max(0, log.getLastRow() - 1) +
+    '행, 근무집계 ' + Math.max(0, work.getLastRow() - 1) + '행, 합계 ' + totalRows + '명.' +
+    (migrated ? ' (打刻로그를 4열로 정리했습니다)' : '');
   Logger.log(msg);
   return msg;
+}
+
+/**
+ * 직원별 합계 탭을 직원 명부에 맞춰 다시 채운다 (수식).
+ * 직원을 새로 추가한 뒤 이 함수를 한 번 실행하면 합계 줄이 늘어난다.
+ */
+function refreshTotals() {
+  var msg = '합계 ' + syncTotals_(ss_()) + '명 갱신.';
+  Logger.log(msg);
+  return msg;
+}
+
+/** 직원 목록 → 직원별 합계 시트의 사번/이름 + COUNTIFS/SUMIF 수식 */
+function syncTotals_(ss) {
+  var emp = ss.getSheetByName(CFG.SHEET_EMPLOYEES);
+  var tot = ss.getSheetByName(CFG.SHEET_TOTAL);
+  if (!tot) { tot = ss.insertSheet(CFG.SHEET_TOTAL); }
+
+  var list = [];
+  if (emp && emp.getLastRow() > 1) {
+    list = emp.getRange(2, 1, emp.getLastRow() - 1, 2).getValues();
+  }
+
+  tot.getRange(1, 1, 1, TOTAL_HEADER.length).setValues([TOTAL_HEADER])
+    .setFontWeight('bold').setBackground('#eeeeee');
+  tot.setFrozenRows(1);
+  if (tot.getMaxRows() < list.length + 1) {
+    tot.insertRowsAfter(tot.getMaxRows(), list.length + 1 - tot.getMaxRows());
+  }
+  tot.getRange(2, 1, Math.max(1, tot.getMaxRows() - 1), TOTAL_HEADER.length).clearContent();
+
+  var q = "'" + CFG.SHEET_WORK + "'";
+  var values = [];
+  for (var i = 0; i < list.length; i++) {
+    var id = String((list[i] || [])[0] == null ? '' : list[i][0]).trim();
+    var name = String((list[i] || [])[1] == null ? '' : list[i][1]).trim();
+    if (!id) { continue; }
+    var rn = values.length + 2;
+    values.push([
+      id, name,
+      '=COUNTIFS(' + q + '!$B:$B, $A' + rn + ', ' + q + '!$E:$E, "<>")',
+      '=SUMIF(' + q + '!$B:$B, $A' + rn + ', ' + q + '!$G:$G)'
+    ]);
+  }
+  if (values.length) {
+    tot.getRange(2, 1, values.length, TOTAL_HEADER.length).setValues(values);
+  }
+  tot.getRange('A2:A').setNumberFormat('@');
+  tot.getRange('C2:C').setNumberFormat('0');
+  tot.getRange('D2:D').setNumberFormat('0.00');
+  return values.length;
 }
 
 /**
@@ -589,13 +759,25 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
+  t('설정: 버전 1.2.0', CFG.VERSION === '1.2.0');
   t('설정: PIN 없이 打刻 (REQUIRE_PIN=false)', CFG.REQUIRE_PIN === false);
-  t('설정: 사진 저장 꺼짐 (SAVE_PHOTO=false)', CFG.SAVE_PHOTO === false);
+  t('설정: 打刻로그 4열', LOG_HEADER.length === 4 && LOG_HEADER.join(',') === '일시(JST),사번,이름,구분');
+  t('설정: 근무집계 7열', WORK_HEADER.length === 7);
   t('QR 파싱: PKL: 접두사 제거', parseQrPayload_('PKL:abcdef0123456789abcdef0123456789') === 'abcdef0123456789abcdef0123456789');
   t('QR 파싱: 이상한 문자열 거부', parseQrPayload_('hello world!') === '');
   t('출근/퇴근 토글', decideKind_('') === '출근' && decideKind_('출근') === '퇴근' && decideKind_('퇴근') === '출근');
   t('JST 변환 (UTC 2026-12-14T00:00:00Z → 09:00)', formatJst_(Date.UTC(2026, 11, 14, 0, 0, 0)) === '2026-12-14 09:00:00');
   t('JST 역변환', parseJst_('2026-12-14 09:00:00') === Date.UTC(2026, 11, 14, 0, 0, 0));
+
+  var d46 = workDuration_('2026-12-15 08:46:00', '2026-12-15 17:16:00');
+  t('근무시간 8시간 30분', !!d46 && d46.text === '8시간 30분' && d46.hours === 8.5);
+  var dNight = workDuration_('2026-12-15 22:00:00', '2026-12-16 06:00:00');
+  t('야간근무(자정 넘김) 8시간', !!dNight && dNight.text === '8시간 00분' && dNight.hours === 8);
+  t('근무시간 역순은 계산 안 함', workDuration_('2026-12-15 17:00:00', '2026-12-15 09:00:00') === null);
+  t('일본어 구분', kindJa_('출근') === '出勤' && kindJa_('퇴근') === '退勤');
+  t('일본어 메일 제목', mailSubject_('출근', '2026-12-15 09:01:02', '山田 太郎') === '[打刻] 09:01 出勤（山田 太郎）');
+  t('일본어 메일 본문', mailBody_('퇴근', '2026-12-15 18:03:00', '山田 太郎') ===
+    '山田 太郎 様\n\n2026-12-15 18:03:00 (JST) に「退勤」として記録されました。');
 
   var TOK = 'tok00000000000000000000000000001';
   var rows = [['E001', '테스트', 'a@example.com', '1234', TOK, 'TRUE']];
@@ -603,6 +785,8 @@ function selfTest() {
   t('없는 토큰', employeeFromRows_(rows, 'nope') === null);
 
   var log = [];
+  var work = [];
+  var mail = [];
   var mem = {};
   var ctxOf = function (ms, cfg) {
     return {
@@ -614,29 +798,62 @@ function selfTest() {
         return null;
       },
       appendLog_: function (r) { log.push(r); },
-      savePhoto_: function () { return 'https://example.com/p.jpg'; },
-      notify_: function () { return true; },
+      appendShift_: function (r) { work.push({ open: r.timeJst, id: r.id, closed: '' }); },
+      closeShift_: function (r) {
+        for (var i = work.length - 1; i >= 0; i--) {
+          if (work[i].id === r.id && !work[i].closed) {
+            work[i].closed = r.timeJst;
+            var d = workDuration_(work[i].open, r.timeJst);
+            return { matched: true, hours: d ? d.hours : null };
+          }
+        }
+        work.push({ open: '', id: r.id, closed: r.timeJst });
+        return { matched: false };
+      },
+      notify_: function (to, subject, body) { mail.push({ to: to, subject: subject, body: body }); return true; },
       getPinState_: function (k) { return mem[k] || null; },
       setPinState_: function (k, v) { if (v) { mem[k] = v; } else { delete mem[k]; } }
     };
   };
-  var T0 = Date.UTC(2026, 11, 14, 0, 0, 0);   // JST 09:00
+  var T0 = Date.UTC(2026, 11, 15, 0, 0, 0);   // JST 2026-12-15 09:00
 
-  // --- v1.1.0 기본 모드: PIN 없이 打刻 ---
-  var r1 = handlePunch_({ qr: 'PKL:' + TOK, photo: 'data:image/jpeg;base64,AA==' }, ctxOf(T0));
+  // --- v1.1 기본 모드: PIN 없이 打刻 ---
+  var r1 = handlePunch_({ qr: 'PKL:' + TOK, device: 'Mozilla/5.0', photo: 'data:image/jpeg;base64,AA==' }, ctxOf(T0));
   t('PIN 없이 打刻: 출근', r1.ok === true && r1.kind === '출근' && log.length === 1);
-  t('사진 저장 꺼진 상태에서는 photoUrl 없음', r1.photoUrl === '');
+  t('打刻로그에 4개 값만', log[0].timeJst === '2026-12-15 09:00:00' && log[0].id === 'E001' &&
+    log[0].name === '테스트' && log[0].kind === '출근');
+  t('기기·사진·IP 저장 안 함', log[0].device === undefined && log[0].photoUrl === undefined && log[0].ip === undefined);
+  t('출근하면 근무집계 줄 열림', work.length === 1 && work[0].open === '2026-12-15 09:00:00' && !work[0].closed);
   t('응답에 직원 이름 포함', r1.name === '테스트');
 
   var r2 = handlePunch_({ qr: 'PKL:' + TOK }, ctxOf(T0 + 10 * 1000));
   t('60초 내 중복은 기록하지 않음', r2.ok === true && r2.duplicate === true && log.length === 1);
 
-  var r3 = handlePunch_({ qr: 'PKL:' + TOK }, ctxOf(T0 + 5 * 3600 * 1000));
+  var r3 = handlePunch_({ qr: 'PKL:' + TOK }, ctxOf(T0 + 8 * 3600 * 1000 + 30 * 60 * 1000));   // 17:30
   t('PIN 없이 打刻: 다음에는 퇴근', r3.ok === true && r3.kind === '퇴근' && log.length === 2);
+  t('퇴근하면 근무시간 8시간 30분', r3.hours === 8.5 && work.length === 1 && work[0].closed === '2026-12-15 17:30:00');
+  t('메일은 일본어 제목·본문', mail.length === 2 &&
+    mail[0].subject === '[打刻] 09:00 出勤（테스트）' &&
+    mail[0].body === '테스트 様\n\n2026-12-15 09:00:00 (JST) に「出勤」として記録されました。');
+  t('메일에 사번·기기·IP 없음', mail[0].body.indexOf('E001') < 0 && mail[0].body.indexOf('Mozilla') < 0);
+
+  // --- 짝 없는 퇴근: 마지막 기록이 출근인데 근무집계에 미퇴근 줄이 없을 때 ---
+  var work2 = [];
+  var orphanCtx = {
+    rows: rows, now: new Date(T0),
+    lastPunch_: function () { return { ms: parseJst_('2026-12-14 18:00:00'), timeStr: '2026-12-14 18:00:00', kind: '출근' }; },
+    appendLog_: function () { },
+    appendShift_: function () { throw new Error('출근 줄을 열면 안 됨'); },
+    closeShift_: function (r) { work2.push(r.timeJst); return { matched: false }; },
+    notify_: function () { return true; }
+  };
+  var rOr = handlePunch_({ qr: 'PKL:' + TOK }, orphanCtx);
+  t('짝 없는 퇴근: 퇴근만 기록 + 경고', rOr.ok === true && rOr.kind === '퇴근' &&
+    rOr.hours === null && work2.length === 1 && String(rOr.warnings.join('|')).indexOf('shift') >= 0);
 
   // --- PIN 요구 모드 (예전 동작 복기) ---
   var pinCfg = {
-    REQUIRE_PIN: true, SAVE_PHOTO: false, SEND_MAIL: true, DUP_WINDOW_SEC: 60,
+    REQUIRE_PIN: true, SEND_MAIL: true, DUP_WINDOW_SEC: 60,
     PIN_MAX_FAILS: 5, PIN_FAIL_WINDOW_SEC: 600, PIN_LOCK_SEC: 300
   };
   var r4 = handlePunch_({ qr: 'PKL:' + TOK, pin: '9999' }, ctxOf(T0 + 6 * 3600 * 1000, pinCfg));
