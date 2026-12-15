@@ -1,6 +1,6 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.3.0
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.4.0
  * ============================================================
  *  구성
  *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계" / "월별 합계" / "연도별 합계"
@@ -13,6 +13,16 @@
  *   3) 편집기에서 setup() 한 번 실행 → 탭·머리글·샘플 5명·서식 준비
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
+ *
+ *  v1.4.0 변경 (실사용 안정성 — 태블릿의 오프라인 큐를 받아 주는 쪽)
+ *   1. 태블릿이 통신이 끊긴 채 찍은 打刻을 "찍은 시각"과 함께 다시 보낸다(offlineAt).
+ *      서버는 그 시각을 받아 기록하되, 허용 창(기본 과거 3일·미래 10분)을 벗어나면
+ *      서버 시각으로 기록하고 warnings 로 알린다. 응답에 offline:true 가 붙는다.
+ *   2. 그렇게 들어온 줄은 打刻로그 '일시' 칸에 셀 메모(補記 — 오프라인)를 남긴다.
+ *      열을 늘리지 않으므로 기존 4열 구조·수식은 그대로다.
+ *   3. action=today (관리자 키 필요) — 그날의 직원별 출근·퇴근·상태(근무 중/퇴근 완료/미출근).
+ *      admin.html의 '오늘 현황'이 이 값을 쓴다. health 에도 todayPunches·todayWorking을 더했다.
+ *   4. 서버 오류는 Logger 에 남기고, 태블릿이 다시 보낼 수 있도록 BUSY·SERVER_ERROR 에 retryAfterSec 를 붙였다.
  *
  *  v1.3.0 변경 (지윤 님 요청: "더해서 월별, 연도별로도 나누어서 확인할 수 있는 기능을 추가하면 좋겠는데")
  *   1. 근무집계에 '연도'(H열)·'연월'(I열) 칸을 더했다(7열 → 9열). 근무일에서 자동으로 채운다.
@@ -78,8 +88,10 @@ var CFG = {
   PIN_MAX_FAILS: 5,                // 창(아래) 안에서 PIN 5회 실패 → 잠금
   PIN_FAIL_WINDOW_SEC: 600,        // 실패 횟수 집계 창 10분
   PIN_LOCK_SEC: 300,               // 잠금 5분
+  OFFLINE_MAX_AGE_MIN: 4320,       // v1.4: 오프라인 補記로 받아 주는 최대 과거(분) = 3일
+  OFFLINE_FUTURE_MIN: 10,          // v1.4: 태블릿 시계가 앞서 있어도 받아 주는 한도(분)
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
-  VERSION: '1.3.0'
+  VERSION: '1.4.0'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
@@ -196,6 +208,89 @@ function isDuplicate_(last, nowStr, nowMs, windowSec) {
     if (diff < 0 && diff > -toleranceMs) { return true; }        // 시계 오차 수준
   }
   return false;
+}
+
+/**
+ * 오프라인 補記 시각 해석 (v1.4).
+ *   v     : 태블릿이 큐에 적어 둔 JST 문자열 "2026-12-15 09:01" (초가 있어도 된다)
+ *   nowMs : 서버 현재 시각(ms)
+ *   cfg   : OFFLINE_MAX_AGE_MIN(과거 허용 분) · OFFLINE_FUTURE_MIN(미래 허용 분)
+ * 반환: { ok, timeJst, ms, reason } — reason: '' | 'empty' | 'format' | 'too_old' | 'future'
+ *
+ *  왜 필요한가: 통신이 끊긴 사이에 찍은 打刻을 나중에 받으면, 서버 시각으로 적으면 근무시간이 틀어진다.
+ *  그래서 '찍은 시각'을 받아 주되, 틀린 시계/장난으로 오래된 시각이 들어오는 것은 창으로 막는다.
+ */
+function parseOfflineAt_(v, nowMs, cfg) {
+  cfg = cfg || CFG;
+  var s = String(v == null ? '' : v).trim();
+  if (!s) { return { ok: false, timeJst: '', ms: NaN, reason: 'empty' }; }
+  var ms = parseJst_(s);
+  if (!isFinite(ms)) { return { ok: false, timeJst: '', ms: NaN, reason: 'format' }; }
+  var now = Number(nowMs);
+  if (!isFinite(now)) { now = Date.now(); }
+  var maxAgo = Number(cfg.OFFLINE_MAX_AGE_MIN || 0) * 60000;
+  var maxAhead = Number(cfg.OFFLINE_FUTURE_MIN || 0) * 60000;
+  if (maxAgo > 0 && (now - ms) > maxAgo) { return { ok: false, timeJst: '', ms: ms, reason: 'too_old' }; }
+  if (maxAhead > 0 && (ms - now) > maxAhead) { return { ok: false, timeJst: '', ms: ms, reason: 'future' }; }
+  return { ok: true, timeJst: formatJst_(ms), ms: ms, reason: '' };
+}
+
+/**
+ * 하루치 직원별 출퇴근 요약 — 순수 함수 (시트 없이 테스트). (v1.4, action=today / health)
+ *   logRows : 打刻로그 데이터 행 [['일시(JST)','사번','이름','구분'], ...]
+ *   dateStr : '2026-12-15'
+ *   empList : 직원 시트 ['사번','이름'] (미출근자도 표에 나오게 하려고 받는다)
+ * 반환: { date, employees:[{id,name,firstIn,lastOut,lastKind,count,status}], counts:{total,working,done,absent,punches} }
+ *   status: 'working'(마지막 기록이 출근) | 'done'(퇴근으로 끝남) | 'absent'(그날 기록 없음)
+ */
+function summarizeDay_(logRows, dateStr, empList) {
+  var day = String(dateStr == null ? '' : dateStr).trim();
+  var map = {}, order = [];
+  function slot(id, name) {
+    if (!map[id]) {
+      map[id] = { id: id, name: name || '', firstIn: '', lastOut: '', lastKind: '', lastMs: -1, count: 0, status: 'absent' };
+      order.push(id);
+    }
+    return map[id];
+  }
+  var emps = empList || [];
+  for (var i = 0; i < emps.length; i++) {
+    var er = emps[i] || [];
+    var eid = String(er[0] == null ? '' : er[0]).trim();
+    if (!eid) { continue; }
+    slot(eid, String(er[1] == null ? '' : er[1]).trim());
+  }
+  if (day) {
+    var rows = logRows || [];
+    for (var j = 0; j < rows.length; j++) {
+      var r = rows[j] || [];
+      var t = cellToJstString_(r[0]);
+      if (t.slice(0, 10) !== day) { continue; }
+      var id = String(r[1] == null ? '' : r[1]).trim();
+      if (!id) { continue; }
+      var s = slot(id, String(r[2] == null ? '' : r[2]).trim());
+      var kind = String(r[3] == null ? '' : r[3]).trim();
+      var ms = parseJst_(t);
+      s.count++;
+      if (kind === '출근' && !s.firstIn) { s.firstIn = t; }
+      if (kind === '퇴근') { s.lastOut = t; }
+      // 마지막 기록은 '시간이 가장 늦은 것'으로 본다(오프라인 補記가 뒤늦게 들어와도 순서가 안 뒤집히게)
+      if (isFinite(ms)) { if (ms >= s.lastMs) { s.lastMs = ms; s.lastKind = kind; } }
+      else { s.lastKind = kind; }
+    }
+  }
+  var out = [];
+  for (var k = 0; k < order.length; k++) {
+    var slotv = map[order[k]];
+    slotv.status = !slotv.count ? 'absent' : (slotv.lastKind === '출근' ? 'working' : 'done');
+    out.push(slotv);
+  }
+  var counts = { total: out.length, working: 0, done: 0, absent: 0, punches: 0 };
+  for (var m = 0; m < out.length; m++) {
+    counts[out[m].status] = (counts[out[m].status] || 0) + 1;
+    counts.punches += out[m].count;
+  }
+  return { date: day, employees: out, counts: counts };
 }
 
 /** PIN 실패 상태를 한 번 올린다 */
@@ -443,7 +538,15 @@ function handlePunch_(payload, ctx) {
   var cfg = (ctx.cfg && typeof ctx.cfg === 'object') ? ctx.cfg : CFG;
   var now = (ctx.now instanceof Date) ? ctx.now : new Date(ctx.now == null ? Date.now() : ctx.now);
   var nowMs = now.getTime();
-  var timeJst = formatJst_(now);
+  var nowJst = formatJst_(now);
+
+  // v1.4: 오프라인 큐가 보낸 打刻 — 태블릿이 적어 둔 '찍은 시각'(offlineAt)을 쓴다.
+  //       허용 창(과거 3일·미래 10분)을 벗어나면 서버 시각으로 기록하고 warnings 로 알린다.
+  var offReq = String(payload.offlineAt == null ? '' : payload.offlineAt).trim();
+  var off = parseOfflineAt_(offReq, nowMs, cfg);
+  var offline = !!off.ok;
+  var timeJst = offline ? off.timeJst : nowJst;
+  var punchMs = offline ? off.ms : nowMs;
 
   var token = parseQrPayload_(payload.qr || payload.token || '');
   if (!token) { return fail_('BAD_QR', 'QR을 읽을 수 없습니다.'); }
@@ -468,7 +571,7 @@ function handlePunch_(payload, ctx) {
   var last = null;
   try { last = ctx.lastPunch_ ? ctx.lastPunch_(emp.id) : null; } catch (eLast) { last = null; }
 
-  if (isDuplicate_(last, timeJst, nowMs, cfg.DUP_WINDOW_SEC)) {
+  if (isDuplicate_(last, timeJst, punchMs, cfg.DUP_WINDOW_SEC)) {
     return {
       ok: true, duplicate: true, code: 'DUPLICATE', name: emp.name,
       kind: String(last.kind || ''), timeJst: String(last.timeStr || timeJst),
@@ -479,6 +582,14 @@ function handlePunch_(payload, ctx) {
   var kind = decideKind_(last && last.kind);
   var warnings = [];
 
+  if (offReq && !offline) {
+    warnings.push('offline: ' + String(off.reason || 'invalid') + ' → 서버 시각으로 기록');
+  }
+  if (offline && last && isFinite(Number(last.ms)) && punchMs < Number(last.ms)) {
+    // 큐가 늦게 풀리면서 순서가 뒤바뀐 경우 — 기록은 남기되 관리자가 확인할 수 있게 알린다
+    warnings.push('offline: 순서가 뒤바뀐 기록입니다(확인 필요)');
+  }
+
   // v1.2: 打刻로그는 4열만. device·photo·ip 는 받아도 저장하지 않는다.
   var rec = {
     timeJst: timeJst,
@@ -486,6 +597,7 @@ function handlePunch_(payload, ctx) {
     name: emp.name,
     kind: kind
   };
+  if (offline) { rec.offline = true; rec.sentJst = nowJst; }     // realCtx_ 의 appendLog_ 가 셀 메모로 남긴다
   try {
     if (ctx.appendLog_) { ctx.appendLog_(rec); }
   } catch (eLog) {
@@ -530,6 +642,7 @@ function handlePunch_(payload, ctx) {
     name: emp.name, kind: kind, kindJa: kindJa_(kind), timeJst: timeJst,
     workDate: shiftDate_(timeJst), workMinutes: workMinutes, hours: hours,
     mailSent: mailSent, warnings: warnings,
+    offline: offline, offlineReason: (offReq && !offline) ? String(off.reason || '') : '',
     message: emp.name + ' ' + timeJst.slice(11, 16) + ' ' + kind
   };
 }
@@ -547,11 +660,15 @@ function doPost(e) {
       out = withLock_(function () { return handlePunch_(p, realCtx_()); });
     } else if (action === 'health') {
       out = health_();
+    } else if (action === 'today') {
+      out = todayApi_(p);
     } else {
       out = fail_('UNKNOWN_ACTION', '알 수 없는 요청입니다: ' + action);
     }
   } catch (err) {
-    out = fail_('SERVER_ERROR', '서버 오류: ' + err);
+    // 태블릿은 이 응답을 받으면 큐에 녕아 두었다가 다시 보낸다(retryAfterSec)
+    try { Logger.log('doPost SERVER_ERROR: ' + ((err && err.stack) || err)); } catch (eLog) {}
+    out = fail_('SERVER_ERROR', '서버 오류: ' + err, { retryAfterSec: 5 });
   }
   return jsonOut_(out);
 }
@@ -563,8 +680,10 @@ function doGet(e) {
     var action = String(p.action || 'health');
     if (action === 'health') { out = health_(); }
     else if (action === 'employees') { out = employeesApi_(p); }
+    else if (action === 'today') { out = todayApi_(p); }
     else { out = fail_('UNKNOWN_ACTION', '알 수 없는 요청입니다: ' + action); }
   } catch (err) {
+    try { Logger.log('doGet SERVER_ERROR: ' + ((err && err.stack) || err)); } catch (eLog) {}
     out = fail_('SERVER_ERROR', '서버 오류: ' + err);
   }
   return jsonOut_(out);
@@ -596,7 +715,7 @@ function withLock_(fn) {
   var lock = LockService.getScriptLock();
   var got = false;
   try { got = lock.tryLock(10000); } catch (e) { got = false; }
-  if (!got) { return fail_('BUSY', '잠시 후 다시 시도해 주세요.'); }
+  if (!got) { return fail_('BUSY', '잠시 후 다시 시도해 주세요.', { retryAfterSec: 3 }); }
   try { return fn(); } finally { try { lock.releaseLock(); } catch (e2) {} }
 }
 
@@ -618,6 +737,12 @@ function health_() {
   // v1.3 탭은 없을 수도 있으므로 따로 읽는다(없으면 null — 구버전 시트에 setup 전)
   try { out.monthRows = Math.max(0, sheet_(CFG.SHEET_MONTH).getLastRow() - 1); } catch (e2) { out.monthRows = null; }
   try { out.yearRows = Math.max(0, sheet_(CFG.SHEET_YEAR).getLastRow() - 1); } catch (e3) { out.yearRows = null; }
+  // v1.4: 태블릿 대기화면에 '오늘 몇 건'만 보여 주기 위한 값(이름 없음)
+  try {
+    var daySum = summarizeDay_(readLogTail_(400), formatJst_(new Date()).slice(0, 10), []);
+    out.todayPunches = daySum.counts.punches;
+    out.todayWorking = daySum.counts.working;
+  } catch (e4) { out.todayPunches = null; out.todayWorking = null; }
   return out;
 }
 
@@ -647,6 +772,26 @@ function employeesApi_(p) {
         token: String(r[4] == null ? '' : r[4]), active: isActive_(r[5])
       };
     })
+  };
+}
+
+/**
+ * action=today : 그날의 직원별 출근·퇴근·상태. 관리자 키가 있어야 응답한다(이름이 들어가므로).
+ *   ?action=today&key=ADMIN_KEY[&date=2026-12-15]
+ * admin.html '오늘 현황' 이 이 값을 쓴다 — 누가 근무 중이고 누가 퇴근을 안 찍었는지 한눈에.
+ */
+function todayApi_(p) {
+  var need = adminKey_();
+  if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
+  if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
+  var today = String((p && p.date) || '').trim();
+  if (!today) { today = formatJst_(new Date()).slice(0, 10); }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(today)) { return fail_('BAD_DATE', '날짜는 2026-12-15 형식으로 넣어 주세요.'); }
+  var sum = summarizeDay_(readLogTail_(3000), today, readEmployees_(ss_()));
+  return {
+    ok: true, code: 'OK', date: sum.date,
+    employees: sum.employees, counts: sum.counts,
+    serverTimeJst: formatJst_(new Date())
   };
 }
 
@@ -699,9 +844,17 @@ function lastPunchFor_(empId) {
   return null;
 }
 
-/** 打刻로그 1행 (v1.2: 4열 고정) */
+/** 打刻로그 1행 (v1.2: 4열 고정). v1.4: 오프라인 補記로 들어온 줄은 '일시' 칸에 셀 메모를 남긴다. */
 function appendLog_(rec) {
-  sheet_(CFG.SHEET_LOG).appendRow([rec.timeJst, rec.id, rec.name, rec.kind]);
+  var sh = sheet_(CFG.SHEET_LOG);
+  sh.appendRow([rec.timeJst, rec.id, rec.name, rec.kind]);
+  if (rec && rec.offline) {
+    try {
+      sh.getRange(sh.getLastRow(), 1).setNote(
+        '오프라인 補記 — 태블릿이 적어 둔 시각입니다. 서버 수신 ' + String(rec.sentJst || formatJst_(new Date()))
+      );
+    } catch (eNote) { /* 메모를 못 남겨도 기록 자체는 그대로 */ }
+  }
 }
 
 /** 근무집계: 출근 줄 열기 (v1.3: 연도·연월도 함께 적는다) */
@@ -1151,7 +1304,8 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
-  t('설정: 버전 1.3.0', CFG.VERSION === '1.3.0');
+  t('설정: 버전 1.4.0', CFG.VERSION === '1.4.0');
+  t('설정: 오프라인 補記 허용 창(3일·10분)', CFG.OFFLINE_MAX_AGE_MIN === 4320 && CFG.OFFLINE_FUTURE_MIN === 10);
   t('설정: PIN 없이 打刻 (REQUIRE_PIN=false)', CFG.REQUIRE_PIN === false);
   t('설정: 打刻로그 4열', LOG_HEADER.length === 4 && LOG_HEADER.join(',') === '일시(JST),사번,이름,구분');
   t('설정: 근무집계 9열 · 근무시간(분) · 연도·연월', WORK_HEADER.length === 9 &&
@@ -1162,6 +1316,36 @@ function selfTest() {
   t('설정: 기간 탭 이름', CFG.SHEET_MONTH === '월별 합계' && CFG.SHEET_YEAR === '연도별 합계');
   t('QR 파싱: PKL: 접두사 제거', parseQrPayload_('PKL:abcdef0123456789abcdef0123456789') === 'abcdef0123456789abcdef0123456789');
   t('QR 파싱: 이상한 문자열 거부', parseQrPayload_('hello world!') === '');
+
+  // --- v1.4: 오프라인 補記 시각 ---
+  var oNow = Date.UTC(2026, 11, 15, 9, 30, 0);                     // JST 2026-12-15 18:30
+  var oOk = parseOfflineAt_('2026-12-15 17:55', oNow, CFG);
+  t('오프라인 시각: 35분 전은 받아들임', oOk.ok === true && oOk.timeJst === '2026-12-15 17:55', JSON.stringify(oOk));
+  t('오프라인 시각: 초가 있어도 분 단위로', parseOfflineAt_('2026-12-15 17:55:42', oNow, CFG).timeJst === '2026-12-15 17:55');
+  t('오프라인 시각: 3일 넘게 지난 값은 거부(too_old)', parseOfflineAt_('2026-12-10 09:00', oNow, CFG).reason === 'too_old');
+  t('오프라인 시각: 10분 이상 미래는 거부(future)', parseOfflineAt_('2026-12-15 18:45', oNow, CFG).reason === 'future');
+  t('오프라인 시각: 형식 오류·빈칸', parseOfflineAt_('어제 밤', oNow, CFG).reason === 'format' &&
+    parseOfflineAt_('', oNow, CFG).reason === 'empty');
+
+  // --- v1.4: 하루 요약(출근 중·퇴근 완료·미출근) ---
+  var dRows = [
+    ['2026-12-15 09:02', 'E001', '테스트', '출근'],
+    ['2026-12-15 12:00', 'E002', '둘째', '출근'],
+    ['2026-12-15 18:10', 'E002', '둘째', '퇴근'],
+    ['2026-12-14 09:00', 'E001', '테스트', '출근'],       // 어제 것
+    ['2026-12-15 18:20', 'E003', '셋째', '퇴근']           // 짝 없는 퇴근
+  ];
+  var dSum = summarizeDay_(dRows, '2026-12-15', [['E001', '테스트'], ['E002', '둘째'], ['E003', '셋째'], ['E004', '넷째']]);
+  var dById = {};
+  dSum.employees.forEach(function (e) { dById[e.id] = e; });
+  t('하루 요약: 직원 순서대로 4명(미출근 포함)', dSum.employees.length === 4 && dSum.employees[0].id === 'E001');
+  t('하루 요약: 출근만 있으면 근무 중', dById.E001.status === 'working' && dById.E001.firstIn === '2026-12-15 09:02' && dById.E001.lastOut === '');
+  t('하루 요약: 퇴근으로 끝나면 퇴근 완료', dById.E002.status === 'done' && dById.E002.lastOut === '2026-12-15 18:10');
+  t('하루 요약: 짝 없는 퇴근도 퇴근 완료', dById.E003.status === 'done' && dById.E003.count === 1);
+  t('하루 요약: 기록 없으면 미출근', dById.E004.status === 'absent' && dById.E004.count === 0);
+  t('하루 요약: 건수 집계', dSum.counts.punches === 4 && dSum.counts.working === 1 &&
+    dSum.counts.done === 2 && dSum.counts.absent === 1 && dSum.counts.total === 4, JSON.stringify(dSum.counts));
+  t('하루 요약: 다른 날짜는 안 섮인다', summarizeDay_(dRows, '2026-12-14', []).counts.punches === 1);
   t('출근/퇴근 토글', decideKind_('') === '출근' && decideKind_('출근') === '퇴근' && decideKind_('퇴근') === '출근');
   t('JST 변환 (UTC 2026-12-14T00:00:00Z → 09:00, 초 없음)', formatJst_(Date.UTC(2026, 11, 14, 0, 0, 0)) === '2026-12-14 09:00');
   t('JST 변환: 초는 버린다 (00:00:59 → 09:00)', formatJst_(Date.UTC(2026, 11, 14, 0, 0, 59)) === '2026-12-14 09:00');
@@ -1280,6 +1464,26 @@ function selfTest() {
 
   var r3 = handlePunch_({ qr: 'PKL:' + TOK }, ctxOf(T0 + 8 * 3600 * 1000 + 30 * 60 * 1000));   // 17:30
   t('PIN 없이 打刻: 다음에는 퇴근', r3.ok === true && r3.kind === '퇴근' && log.length === 2);
+
+  // --- v1.4: 오프라인 큐가 보낸 打刻 (찍은 시각을 그대로 기록) ---
+  var offLog = [];
+  var offCtx = function (ms) {
+    var c = ctxOf(ms, null);
+    c.appendLog_ = function (x) { offLog.push(x); };
+    c.lastPunch_ = function () { return null; };
+    c.appendShift_ = function () {};
+    c.closeShift_ = function () { return { matched: false }; };
+    c.notify_ = function () { return true; };          // 메일 검사(mail.length)를 건드리지 않는다
+    return c;
+  };
+  var rOff = handlePunch_({ qr: 'PKL:' + TOK, offlineAt: '2026-12-15 08:58' }, offCtx(T0 + 2 * 3600 * 1000));
+  t('오프라인 打刻: 찍은 시각으로 기록', rOff.ok === true && rOff.offline === true && rOff.timeJst === '2026-12-15 08:58', JSON.stringify(rOff));
+  t('오프라인 打刻: 로그에 offline 표시', offLog.length === 1 && offLog[0].timeJst === '2026-12-15 08:58' && offLog[0].offline === true);
+  var rOld = handlePunch_({ qr: 'PKL:' + TOK, offlineAt: '2026-12-01 09:00' }, offCtx(T0 + 3 * 3600 * 1000));
+  t('오프라인 打刻: 너무 오래된 값은 서버 시각 + 경고', rOld.ok === true && rOld.offline === false &&
+    rOld.timeJst === '2026-12-15 12:00' && String(rOld.warnings.join('|')).indexOf('offline') >= 0, JSON.stringify(rOld));
+  var rFut = handlePunch_({ qr: 'PKL:' + TOK, offlineAt: '2026-12-16 09:00' }, offCtx(T0 + 3 * 3600 * 1000));
+  t('오프라인 打刻: 미래 시각도 거부(서버 시각)', rFut.offline === false && String(rFut.warnings.join('|')).indexOf('future') >= 0, JSON.stringify(rFut));
   t('퇴근하면 근무시간 510분 / 8시간 30분', r3.workMinutes === 510 && r3.hours === 8.5 &&
     work.length === 1 && work[0].closed === '2026-12-15 17:30' && work[0].minutes === 510);
   t('메일은 일본어 제목·본문', mail.length === 2 &&

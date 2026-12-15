@@ -8,13 +8,25 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>QR 打刻 / QR 출퇴근</title>
 <!--
-  index.html — 태블릿 키오스크 화면  v1.1.0
+  index.html — 태블릿 키오스크 화면  v1.4.0
   · 서버: Code.gs (Google Apps Script) — 설정 화면에서 /exec URL 입력
   · 라이브러리: lib/qr-tc-core.js (공통 로직), lib/jsQR.js (QR 인식, 오프라인 동작)
   · 앱 설치 불필요. 브라우저 전체화면(키오스크)으로 띄워 쓴다.
   · v1.1.0: 직원 PIN 입력 화면과 스냅숏 사진 촬영을 없앴다. QR을 비추면 바로 打刻.
-            카메라가 안 잡히는 기기를 위해 후면→전면→아무 카메라 순서로 자동 재시도하고,
-            실패 원인(권한 거부·카메라 없음·다른 앱 사용 중)을 화면에 함께 보여 준다.
+  · v1.4.0 (실사용 안정성):
+      1) 통신이 끊겨도 打刻을 잃지 않는다 — 실패한 打刻은 이 기기의 localStorage 큐에
+         "찍은 시각"과 함께 저장되고, 통신이 돌아오면 자동으로 다시 보낸다.
+         (30초마다 · online 이벤트 · 앱 시작 · 다음 사람 打刻 직전에 순서대로 재전송.
+          큐에 남은 건수를 대기화면 왼쪽 아래에 보여 주고, 누르면 바로 재전송한다)
+      2) 통신 요청에 15초 제한(AbortController)을 걸었다 — 응답이 없으면 멈춰 있지 않고 큐로 넘어간다.
+      3) 화면 꺼짐 방지(Wake Lock)를 계속 붙잡는다 — 해제되면 다시 요청하고, 미지원 브라우저에는
+         기기 설정을 바꾸라는 안내를 대기화면에 남긴다.
+      4) 카메라가 죽으면 스스로 살린다 — 트랙이 끝나거나(다른 앱·화면 꺼짐) 영상이 12초 멈추면
+         카메라를 다시 연다(스캔 화면당 3회까지, 그 뒤에는 다시 시도 버튼).
+      5) 오래 켜 둔 태블릿을 위한 자동 새로고침 — 12시간 넘게 아무 打刻이 없으면 대기화면에서
+         스스로 페이지를 새로 읽는다(설정·큐는 그대로 남는다).
+      6) 打刻 결과에 그날 근무시간을 함께 보여 주고(퇴근), 대기화면에는 오늘 打刻 건수만
+         이름 없이 작게 보여 준다(개인정보 노출 없이 '기록이 되고 있는지' 확인용).
   · 화면 문구는 아래 STRINGS 한 곳에 모아 두었다. (기본 ja, 설정에서 ko 전환)
 -->
 <style>
@@ -33,7 +45,7 @@
   .hidden{display:none !important;}
 
   /* ---------- 대기 화면 ---------- */
-  #scr-idle{background:radial-gradient(120% 90% at 50% 0%,#16233c 0%,#0b1220 60%,#080e18 100%);cursor:pointer;}
+  #scr-idle{background:radial-gradient(120% 90% at 50% 0%,#16233c 0%,#0b1220 60%,#080e18 100%);cursor:pointer;justify-content:center;}
   #scr-idle .brand{font-size:3.2vmin;letter-spacing:.35em;color:var(--dim);text-transform:uppercase;}
   #clock{font-size:26vmin;line-height:.92;font-variant-numeric:tabular-nums;font-weight:600;letter-spacing:-.02em;
     text-shadow:0 0 6vmin rgba(51,214,159,.18);}
@@ -49,6 +61,14 @@
   #dot.bad{background:var(--danger);}
   #btn-gear{right:2vmin;bottom:1.4vmin;background:none;border:0;color:#33425c;font-size:4.4vmin;padding:2vmin;}
   #cfg-warn{position:absolute;left:0;right:0;top:0;background:var(--danger);color:#1a0b0b;font-size:3vmin;padding:1.4vmin 2vmin;text-align:center;font-weight:600;}
+
+  /* 칩(대기화면 왼쪽 아래) — 미전송 건수 / 오늘 건수 / 화면 꺼짐 방지 안내 */
+  #idle-chips{position:absolute;left:2.6vmin;bottom:6.2vmin;display:flex;flex-direction:column;align-items:flex-start;gap:1vmin;max-width:70vw;}
+  .chip{font-size:2.5vmin;line-height:1.25;padding:.9vmin 1.8vmin;border-radius:99px;background:#18243a;color:#cdd8e8;border:1px solid var(--line);text-align:left;}
+  .chip.warn{background:#3a2a12;border-color:#6b4a12;color:#ffd9a0;}
+  .chip.queue{background:#2b2410;border-color:#6b5712;color:#ffd274;font-weight:700;}
+  .chip.today{color:#7c8ba4;}
+  #today-chip:empty,#wake-chip.hidden,#queue-chip.hidden{display:none;}
 
   /* ---------- 스캔 화면 ---------- */
   #scr-scan{background:#05080e;justify-content:space-between;padding:2vmin;}
@@ -69,6 +89,7 @@
   #scr-result{gap:1vh;}
   #scr-result.ok{background:radial-gradient(100% 80% at 50% 0%,#0f3a2e 0%,#0b1220 70%);}
   #scr-result.dup{background:radial-gradient(100% 80% at 50% 0%,#3a3418 0%,#0b1220 70%);}
+  #scr-result.off{background:radial-gradient(100% 80% at 50% 0%,#3a2f12 0%,#0b1220 70%);}
   #scr-result.err{background:radial-gradient(100% 80% at 50% 0%,#3a1a1a 0%,#0b1220 70%);}
   .res-kind{font-size:8vmin;font-weight:700;letter-spacing:.06em;}
   .res-name{font-size:9vmin;font-weight:600;text-align:center;line-height:1.1;}
@@ -102,6 +123,12 @@
   @keyframes spin{to{transform:rotate(360deg)}}
   #busy .t{font-size:4vmin;}
 
+  /* ---------- 알림 토스트 ---------- */
+  #toast{position:fixed;left:50%;bottom:12vmin;transform:translateX(-50%) translateY(3vmin);opacity:0;pointer-events:none;
+    background:#14342a;border:0.3vmin solid #2b6b52;color:#c9f5e1;font-size:3.2vmin;padding:2vmin 3.4vmin;border-radius:99px;
+    transition:opacity .25s,transform .25s;z-index:70;max-width:90vw;text-align:center;}
+  #toast.on{opacity:1;transform:translateX(-50%) translateY(0);}
+
   /* ---------- 관리 비밀번호(설정 잠금) ---------- */
   #gate{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(5,8,14,.9);z-index:60;}
   #gate.on{display:flex;}
@@ -127,6 +154,11 @@
     <div id="date"></div>
     <div class="tap-hint" id="i-tap">画面をタッチ</div>
     <div class="corner" id="net-wrap"><span id="dot"></span><span id="net-txt">--</span></div>
+    <div id="idle-chips">
+      <button class="chip queue hidden" id="queue-chip" aria-label="resend queue"></button>
+      <span class="chip warn hidden" id="wake-chip"></span>
+      <span class="chip today" id="today-chip"></span>
+    </div>
     <button id="btn-gear" aria-label="settings">⚙</button>
   </section>
 
@@ -179,6 +211,10 @@
       </div>
       <div class="set-status" id="set-status"></div>
       <div class="set-note" id="i-set-note"></div>
+      <div class="set-row">
+        <button id="btn-flush-now">未送信を今すぐ送信</button>
+      </div>
+      <div class="set-status" id="queue-status"></div>
       <div>
         <label for="set-pw" id="i-pw">管理パスワード変更</label>
         <input id="set-pw" type="password" inputmode="numeric" maxlength="12" autocomplete="new-password">
@@ -190,6 +226,9 @@
 
   <!-- ===== 송신 중 ===== -->
   <div id="busy"><div class="spin"></div><div class="t" id="i-busy">記録中…</div></div>
+
+  <!-- ===== 알림 ===== -->
+  <div id="toast"></div>
 
   <!-- ===== 관리 비밀번호 ===== -->
   <div id="gate">
@@ -235,6 +274,7 @@
       camOne: 'この端末にはカメラが1台だけです。',
       camSwitch: 'カメラを切り替え',
       camStarting: 'カメラ準備中…',
+      camRestart: 'カメラを再接続しています…',
       camSwitched: 'カメラを切り替えました',
       unknownQr: '登録されていないQRです。',
       inactive: 'このカードは無効です。',
@@ -243,6 +283,17 @@
       needServerUpdate: 'サーバー（Code.gs）がまだ古い版です。Apps Scriptで新しいバージョンを再デプロイしてください。',
       busyServer: '混み合っています。少し待ってから。',
       generic: '記録できませんでした（{code}）',
+      offlineTitle: 'オフライン保存',
+      offlineNote: '{t} に受け付けました。未送信 {n}件 — 通信が戻ると自動で送信します。',
+      queueBadge: '未送信 {n}件（タップで送信）',
+      queueSent: '未送信 {n}件を送信しました',
+      queueLeft: 'まだ送信できません（通信を確認してください）',
+      queueEmpty: '未送信はありません',
+      wakeHint: '画面の自動オフを防げません。端末の設定で「画面のタイムアウト」をオフにしてください。',
+      wakeOff: '画面オフ防止が解除されました（画面をタッチすると再開します）',
+      todayCount: '本日 {n}件',
+      workTime: '勤務 {t}',
+      flushNow: '未送信を今すぐ送信',
       settings: '管理設定',
       url: 'Apps Script URL (/exec)',
       lang: '表示言語',
@@ -255,7 +306,7 @@
       pwLabel: '管理パスワード変更',
       pwBtn: 'パスワード変更',
       reset: '全設定を初期化',
-      resetConfirm: '本当に初期化しますか？（URL・パスワードが消えます）',
+      resetConfirm: '本当に初期化しますか？（URL・パスワード・未送信の控えが消えます）',
       gate: '管理パスワード',
       wrongPw: 'パスワードが違います',
       saved: '保存しました',
@@ -286,6 +337,7 @@
       camOne: '이 기기에는 카메라가 1대뿐입니다.',
       camSwitch: '카메라 전환',
       camStarting: '카메라 준비 중…',
+      camRestart: '카메라를 다시 연결하는 중…',
       camSwitched: '카메라를 바꿨습니다',
       unknownQr: '등록되지 않은 QR입니다.',
       inactive: '사용 중지된 카드입니다.',
@@ -294,6 +346,17 @@
       needServerUpdate: '서버(Code.gs)가 아직 예전 버전입니다. Apps Script에서 새 버전으로 다시 배포해 주세요.',
       busyServer: '혼잡합니다. 잠시 후 다시 시도하세요.',
       generic: '기록하지 못했습니다 ({code})',
+      offlineTitle: '오프라인 저장',
+      offlineNote: '{t} 로 접수했습니다. 미전송 {n}건 — 통신이 돌아오면 자동으로 보냅니다.',
+      queueBadge: '미전송 {n}건 (눌러서 전송)',
+      queueSent: '미전송 {n}건을 보냈습니다',
+      queueLeft: '아직 보내지 못했습니다 (통신을 확인해 주세요)',
+      queueEmpty: '미전송 없음',
+      wakeHint: '화면 꺼짐 방지를 켤 수 없습니다. 기기 설정에서 화면 자동 꺼짐을 "사용 안 함"으로 두세요.',
+      wakeOff: '화면 꺼짐 방지가 풀렸습니다 (화면을 터치하면 다시 켜집니다)',
+      todayCount: '오늘 {n}건',
+      workTime: '근무 {t}',
+      flushNow: '미전송 지금 보내기',
       settings: '관리 설정',
       url: 'Apps Script URL (/exec)',
       lang: '표시 언어',
@@ -306,7 +369,7 @@
       pwLabel: '관리 비밀번호 변경',
       pwBtn: '비밀번호 변경',
       reset: '전체 설정 초기화',
-      resetConfirm: '정말 초기화할까요? (URL·비밀번호가 지워집니다)',
+      resetConfirm: '정말 초기화할까요? (URL·비밀번호·미전송된 기록이 지워집니다)',
       gate: '관리 비밀번호',
       wrongPw: '비밀번호가 틀렸습니다',
       saved: '저장했습니다',
@@ -316,11 +379,19 @@
     }
   };
 
-  var LSK = { url: 'qrtc.url', lang: 'qrtc.lang', pw: 'qrtc.adminPw', cam: 'qrtc.cam' };
+  var LSK = { url: 'qrtc.url', lang: 'qrtc.lang', pw: 'qrtc.adminPw', cam: 'qrtc.cam', queue: 'qrtc.queue' };
   var DEFAULT_PW = '0000';
   var IDLE_TIMEOUT_MS = 90000;     // 스캔 화면 자동 복귀
   var RESULT_MS = 3000;            // 결과 화면 유지
   var CAM_TIMEOUT_MS = 12000;      // 카메라가 이 시간 안에 안 붙으면 안내
+  var FETCH_TIMEOUT_MS = 15000;    // 요청이 이보다 오래 걸리면 포기하고 큐로 넘긴다
+  var FLUSH_INTERVAL_MS = 30000;   // 미전송 큐 재전송 주기
+  var QUEUE_MAX = 100;             // 큐 최대 건수(넘으면 오래된 것부터 버린다)
+  var CAM_STALL_MS = 12000;        // 영상이 이만큼 멈추면 카메라 재연결
+  var CAM_MAX_RESTART = 3;         // 스캔 화면 1회당 재연결 시도 횟수
+  var KIOSK_RELOAD_MS = 12 * 3600 * 1000;   // 12시간 무사용이면 스스로 새로고침
+  // 서버가 "지금은 처리 못 함"이라고 답한 경우 — 잃지 않고 큐에 넣었다가 다시 보낸다
+  var QUEUEABLE = { BUSY: 1, SERVER_ERROR: 1 };
 
   var S = {
     lang: 'ja',
@@ -330,12 +401,20 @@
     screen: 'idle',
     resultTimer: 0,
     idleTimer: 0,
-    healthTimer: 0
+    healthTimer: 0,
+    queue: [],
+    flushBusy: false,
+    retryMode: 'scan',
+    lastActive: Date.now(),
+    wakeState: ''
   };
 
   var $ = function (id) { return document.getElementById(id); };
   function T(key, vars) {
-    var s = (STRINGS[S.lang] && STRINGS[S.lang][key]) || (STRINGS.ja[key] || key);
+    var lang = STRINGS[S.lang] ? S.lang : 'ja';
+    var s = STRINGS[lang][key];
+    if (s == null) { s = STRINGS.ja[key]; }
+    if (s == null) { s = key; }
     if (vars) {
       for (var k in vars) { if (vars.hasOwnProperty(k)) { s = s.replace('{' + k + '}', vars[k]); } }
     }
@@ -362,7 +441,7 @@
   function show(name) {
     S.screen = name;
     SCREENS.forEach(function (id) { $(id).classList.toggle('on', id === 'scr-' + name); });
-    if (name !== 'scan') { stopCamera(); }
+    if (name !== 'scan') { stopCamera(); stopCamWatch(); }
     if (name !== 'result') { clearTimeout(S.resultTimer); }
     if (name !== 'idle') { clearTimeout(S.idleTimer); }
     document.documentElement.lang = S.lang === 'ko' ? 'ko' : 'ja';
@@ -399,12 +478,15 @@
     $('btn-close-set').textContent = T('closeSet');
     $('btn-save-pw').textContent = T('pwBtn');
     $('btn-reset').textContent = T('reset');
+    $('btn-flush-now').textContent = T('flushNow');
     $('btn-retry').textContent = T('retry');
     $('btn-close').textContent = T('close');
     $('gate-ok').textContent = 'OK';
     $('gate-cancel').textContent = T('close');
     $('btn-switch-cam').title = T('camSwitch');
     $('net-txt').textContent = $('dot').classList.contains('ok') ? T('netOk') : T('netBad');
+    renderQueueChip();
+    renderWakeChip();
     updateCfgWarn();
     tickClock();
   }
@@ -416,13 +498,99 @@
   }
 
   /* ============================================================
+   * 오프라인 큐 — 통신이 끊겨도 打刻을 잃지 않는다
+   *   · 큐 한 칸: { qr:'PKL:...', at:'2026-12-15 09:01'(JST, 기기 시계), held:넣은 시각 }
+   *   · 보낼 때 offlineAt 을 함께 보내 서버가 "찍은 시각"으로 기록한다(허용 창은 서버가 판단).
+   *   · 순서를 지킨다: 새 打刻을 보내기 전에 큐를 먼저 비운다(출근/퇴근 토글이 엉키지 않게).
+   * ============================================================ */
+  function validQueueItem(e) {
+    return !!e && typeof e.qr === 'string' && /^PKL:[A-Za-z0-9_-]{16,64}$/.test(e.qr) &&
+      typeof e.at === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(e.at);
+  }
+
+  function loadQueue() {
+    var list = [];
+    try { list = JSON.parse(lsGet(LSK.queue, '[]')) || []; } catch (e) { list = []; }
+    S.queue = (Array.isArray(list) ? list : []).filter(validQueueItem);
+    renderQueueChip();
+  }
+
+  function saveQueue() {
+    lsSet(LSK.queue, JSON.stringify(S.queue.slice(-QUEUE_MAX)));
+    renderQueueChip();
+  }
+
+  function queueAdd(token, atJst) {
+    var item = {
+      qr: QRTC.makeQrPayload(token),
+      at: atJst || QRTC.formatJstDateTime(new Date()),
+      held: Date.now()
+    };
+    if (!validQueueItem(item)) { return; }
+    S.queue.push(item);
+    if (S.queue.length > QUEUE_MAX) { S.queue = S.queue.slice(S.queue.length - QUEUE_MAX); }
+    saveQueue();
+  }
+
+  function renderQueueChip() {
+    var el = $('queue-chip');
+    if (!el) { return; }
+    var n = S.queue.length;
+    if (n) { el.textContent = T('queueBadge', { n: n }); el.classList.remove('hidden'); }
+    else { el.textContent = ''; el.classList.add('hidden'); }
+    var qs = $('queue-status');
+    if (qs && S.screen === 'settings') { qs.textContent = n ? T('queueBadge', { n: n }) : T('queueEmpty'); }
+  }
+
+  /** 큐를 앞에서부터 차례로 보낸다. 통신이 안 되면 남은 것은 그대로 두고 멈춘다.
+   *  deadline(ms)을 주면 그 시각까지만 시도한다 — 다음 사람 打刻을 너무 오래 기다리게 하지 않기 위해.
+   */
+  function flushQueue(manual, deadline) {
+    if (S.flushBusy) { return Promise.resolve(0); }
+    if (!S.queue.length) { if (manual) { showToast(T('queueEmpty')); } return Promise.resolve(0); }
+    if (!/^https?:\/\//.test(S.url) || !hasFetch()) { return Promise.resolve(0); }
+    if (navigator.onLine === false) { if (manual) { showToast(T('queueLeft')); } return Promise.resolve(0); }
+    S.flushBusy = true;
+    var moved = 0, stopped = false;
+    function step() {
+      if (!S.queue.length) { return Promise.resolve(); }
+      if (deadline && Date.now() > deadline) { return Promise.resolve(); }   // 시간 다 됨 — 나머지는 다음에
+      var item = S.queue[0];
+      return apiPost({ action: 'punch', qr: item.qr, offlineAt: item.at, ts: new Date().toISOString() })
+        .then(function () {
+          S.queue.shift(); moved++; saveQueue();
+          return step();
+        })
+        .catch(function () { stopped = true; });     // 아직 통신 안 됨 — 다음 기회에
+    }
+    return step().then(function () {
+      S.flushBusy = false;
+      saveQueue();
+      if (moved) {
+        setDot(true);
+        showToast(T('queueSent', { n: moved }));
+      } else if (manual && stopped) {
+        showToast(T('queueLeft'));
+      }
+      return moved;
+    }, function () { S.flushBusy = false; return moved; });
+  }
+
+  function flushIfPossible() {
+    if (!S.queue.length || S.posting) { return; }
+    flushQueue(false);
+  }
+
+  /* ============================================================
    * 카메라 + QR 인식
    *   · 후면 카메라 → 전면 카메라 → 아무 카메라 순서로 시도한다.
    *   · 사용자가 고른 카메라는 localStorage에 기억한다.
+   *   · v1.4: 카메라가 끊기면(트랙 종료·영상 정지) 스스로 다시 연다.
    * ============================================================ */
   var cam = { stream: null, detector: null, raf: 0, running: false, lastAt: 0, busyDetect: false, deviceId: '', deviceCount: 0 };
   var workCanvas = document.createElement('canvas');
   var camTimer = 0;
+  var camWatch = { timer: 0, lastTime: -1, stalled: 0, restarts: 0 };
 
   function supportsBarcodeDetector() {
     return (typeof window.BarcodeDetector === 'function');
@@ -476,6 +644,12 @@
       var st = track && track.getSettings ? track.getSettings() : {};
       if (st && st.deviceId) { cam.deviceId = st.deviceId; lsSet(LSK.cam, cam.deviceId); }
       $('cam-info').textContent = (track && track.label) ? track.label : '';
+      // 화면 꺼짐·다른 앱이 카메라를 가져가면 트랙이 끝난다 → 스캔 중이면 스스로 다시 연다
+      if (track && track.addEventListener) {
+        track.addEventListener('ended', function () {
+          if (S.screen === 'scan' && cam.running) { restartCamera('track-ended'); }
+        });
+      }
     } catch (e) {}
     return listCameras().then(function (devs) {
       cam.deviceCount = devs.length || 1;
@@ -514,9 +688,62 @@
     return T('camFail') + detail + (err && err.message ? ' — ' + String(err.message).slice(0, 80) : '');
   }
 
+  /* ---------- 카메라 감시(자동 복구) ---------- */
+  function startCamWatch() {
+    stopCamWatch();
+    camWatch.lastTime = -1;
+    camWatch.stalled = 0;
+    camWatch.restarts = 0;
+    camWatch.timer = setInterval(function () {
+      if (S.screen !== 'scan' || !cam.running) { return; }
+      if (!cam.stream) { restartCamera('stream-lost'); return; }
+      var v = $('video');
+      if (!v || v.readyState < 2) { return; }
+      var ct = v.currentTime || 0;
+      if (ct === camWatch.lastTime) {
+        camWatch.stalled++;
+        if (camWatch.stalled * 3 >= CAM_STALL_MS / 1000) { restartCamera('stalled'); }
+      } else {
+        camWatch.stalled = 0;
+        camWatch.lastTime = ct;
+      }
+    }, 3000);
+  }
+
+  function stopCamWatch() {
+    if (camWatch.timer) { clearInterval(camWatch.timer); camWatch.timer = 0; }
+  }
+
+  /** 스캔 화면을 유지한 채 카메라만 다시 연다 */
+  function restartCamera(reason) {
+    if (S.screen !== 'scan') { return; }
+    if (camWatch.restarts >= CAM_MAX_RESTART) {
+      stopCamWatch();
+      showError(T('camFail'), true);
+      return;
+    }
+    camWatch.restarts++;
+    camWatch.stalled = 0;
+    camWatch.lastTime = -1;
+    cam.running = false;
+    if (cam.raf) { cancelAnimationFrame(cam.raf); cam.raf = 0; }
+    stopCamera();
+    if (S.screen !== 'scan') { return; }
+    $('cam-info').textContent = T('camRestart');
+    startCamera().then(function () {
+      if (S.screen !== 'scan') { stopCamera(); return; }
+      cam.running = true;
+      loop();
+    }).catch(function (err) {
+      stopCamWatch();
+      showError(camErrorText(err), true);
+    });
+  }
+
   function beginScan() {
     if (!/^https?:\/\//.test(S.url)) { showError(T('noUrl')); return; }
     S.posting = false;
+    S.lastActive = Date.now();
     show('scan');
     $('cam-info').textContent = T('camStarting');
     cam.running = false;
@@ -532,13 +759,14 @@
       if (supportsBarcodeDetector()) {
         try { cam.detector = new window.BarcodeDetector({ formats: ['qr_code'] }); } catch (e) { cam.detector = null; }
       }
+      startCamWatch();
       loop();
     }).catch(function (err) {
       clearTimeout(camTimer);
       showError(camErrorText(err), true);
     });
     clearTimeout(S.idleTimer);
-    S.idleTimer = setTimeout(function () { if (S.screen === 'scan') { stopCamera(); show('idle'); } }, IDLE_TIMEOUT_MS);
+    S.idleTimer = setTimeout(function () { if (S.screen === 'scan') { stopCamera(); stopCamWatch(); show('idle'); } }, IDLE_TIMEOUT_MS);
   }
 
   /** 전면/후면(또는 연결된 다른 카메라)으로 바꿔 다시 연다 */
@@ -552,6 +780,7 @@
       cam.deviceId = ids[(at + 1) % ids.length];
       lsSet(LSK.cam, cam.deviceId);
       stopCamera();
+      camWatch.restarts = 0;
       $('cam-info').textContent = T('camStarting');
       startCamera().then(function () {
         if (S.screen !== 'scan') { stopCamera(); return; }
@@ -600,34 +829,52 @@
     var token = QRTC.parseQrPayload(text);
     if (!token) { return; }                         // 다른 QR은 조용히 무시
     S.posting = true;
+    S.lastActive = Date.now();
     cam.running = false;
     if (cam.raf) { cancelAnimationFrame(cam.raf); cam.raf = 0; }
     stopCamera();
+    stopCamWatch();
     beep(880, 0.06);
     sendPunch(token);
   }
 
   /* ============================================================
-   * 서버 전송 (PIN·사진 없음)
+   * 서버 전송 (PIN·사진 없음) + 실패 시 오프라인 큐
    * ============================================================ */
   function sendPunch(token) {
     if (!/^https?:\/\//.test(S.url)) { S.posting = false; showError(T('noUrl')); return; }
-    if (!hasFetch()) { S.posting = false; showError(T('netErr'), true); return; }
+    var atJst = QRTC.formatJstDateTime(new Date());       // 기기 시계 기준 JST (큐에만 쓰는 값)
+
+    // 통신 자체가 없으면 시도하지 않고 바로 큐에 (빠르고, 유실 없음)
+    if (!hasFetch() || navigator.onLine === false) {
+      queueAdd(token, atJst);
+      S.posting = false;
+      showOfflineSaved(atJst, true);
+      return;
+    }
+
     setBusy(true);
     var payload = {
       action: 'punch',
       qr: QRTC.makeQrPayload(token),
-      device: String(navigator.userAgent || '').slice(0, 170),
       ts: new Date().toISOString()
     };
-    apiPost(payload).then(function (res) {
+    // 큐가 남아 있으면 먼저 비운다 — 출근/퇴근 순서가 뒤바뀌지 않게 (최대 5초까지만)
+    var pre = S.queue.length ? flushQueue(false, Date.now() + 5000) : Promise.resolve(0);
+    pre.then(function () { return apiPost(payload); }).then(function (res) {
       setBusy(false);
       S.posting = false;
+      if (res && !res.ok && QUEUEABLE[String(res.code || '')]) {
+        queueAdd(token, atJst);
+        showOfflineSaved(atJst);
+        return;
+      }
       handleResult(res);
     }).catch(function () {
       setBusy(false);
       S.posting = false;
-      showError(T('netErr'), true);
+      queueAdd(token, atJst);                 // 통신 실패 → 잃지 않고 큐에
+      showOfflineSaved(atJst);
     });
   }
 
@@ -658,16 +905,28 @@
     S.resultTimer = setTimeout(function () { show('idle'); }, ms);
   }
 
+  /** 분 → '8시간 30분' / '8時間 30分' */
+  function workText(minutes) {
+    var m = Number(minutes);
+    if (!isFinite(m) || m <= 0) { return ''; }
+    var h = Math.floor(m / 60), mi = m % 60;
+    var hu = S.lang === 'ko' ? '시간 ' : '時間 ';
+    var mu = S.lang === 'ko' ? '분' : '分';
+    return (h > 0 ? h + hu : '') + mi + mu;
+  }
+
   function showSuccess(res) {
     var kind = res.kind === '퇴근' ? 'out' : 'in';
     $('scr-result').className = 'screen on ok';
     $('r-kind').textContent = (kind === 'in') ? T('kindIn') : T('kindOut');
     $('r-name').textContent = (res.name || '') + (S.lang === 'ko' ? ' 님' : ' さん');
     $('r-time').textContent = String(res.timeJst || '').slice(11, 16);
-    $('r-note').textContent = '';
+    var wt = (kind === 'out' && res.workMinutes != null) ? T('workTime', { t: workText(res.workMinutes) }) : '';
     $('r-note').className = 'res-note';
+    $('r-note').textContent = wt;
     $('r-actions').classList.add('hidden');
     $('r-bar').classList.remove('hidden');
+    S.retryMode = 'scan';
     restartBar();
     show('result');
     beep(kind === 'in' ? 1046 : 784, 0.12);
@@ -683,10 +942,28 @@
     $('r-note').textContent = T('dupNote', { t: String(res.timeJst || '') });
     $('r-actions').classList.add('hidden');
     $('r-bar').classList.remove('hidden');
+    S.retryMode = 'scan';
     restartBar();
     show('result');
     beep(520, 0.12);
     scheduleIdle(RESULT_MS);
+  }
+
+  /** 통신이 안 될 때 — 찍은 시각을 기기에 남겨 두고 그 사실을 분명히 알린다 */
+  function showOfflineSaved(atJst, hideRetry) {
+    $('scr-result').className = 'screen on off';
+    $('r-kind').textContent = T('offlineTitle');
+    $('r-name').textContent = '';
+    $('r-time').textContent = String(atJst || '').slice(11, 16);
+    $('r-note').className = 'res-note small';
+    $('r-note').textContent = T('offlineNote', { t: String(atJst || ''), n: S.queue.length });
+    if (hideRetry) { $('r-actions').classList.add('hidden'); }
+    else { $('r-actions').classList.remove('hidden'); }
+    $('r-bar').classList.add('hidden');
+    S.retryMode = 'flush';
+    show('result');
+    beep(660, 0.1);
+    scheduleIdle(6000);
   }
 
   function showError(msg, retryable) {
@@ -699,6 +976,7 @@
     $('r-bar').classList.add('hidden');
     if (retryable) { $('r-actions').classList.remove('hidden'); }
     else { $('r-actions').classList.add('hidden'); }
+    S.retryMode = 'scan';
     show('result');
     beep(240, 0.2);
     scheduleIdle(retryable ? 20000 : 6000);
@@ -715,7 +993,7 @@
   }
 
   /* ============================================================
-   * 서버 통신
+   * 서버 통신 (요청마다 15초 제한)
    * ============================================================ */
   function hasFetch() { return typeof fetch === 'function'; }
 
@@ -723,22 +1001,35 @@
     if (!hasFetch()) { return Promise.reject(new Error('fetch 없음')); }
     // 헤더를 직접 지정하지 않는다: 문자열 본문이면 브라우저가 text/plain;charset=UTF-8 을 붙이고,
     // 이는 CORS 단순요청이라 preflight(OPTIONS)가 나가지 않는다. (Apps Script는 OPTIONS를 처리 못 함)
-    return fetch(S.url, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-      redirect: 'follow'
-    }).then(function (r) {
-      return r.text().then(function (t) {
-        try { return JSON.parse(t); }
-        catch (e) { throw new Error('bad response: ' + t.slice(0, 120)); }
-      });
+    var opt = { method: 'POST', body: JSON.stringify(payload), redirect: 'follow' };
+    var timer = 0, ctl = null;
+    if (typeof AbortController === 'function') {
+      ctl = new AbortController();
+      opt.signal = ctl.signal;
+      timer = setTimeout(function () { try { ctl.abort(); } catch (e) {} }, FETCH_TIMEOUT_MS);
+    }
+    var done = function () { if (timer) { clearTimeout(timer); timer = 0; } };
+    return fetch(S.url, opt).then(function (r) {
+      done();
+      return r.text();
+    }, function (err) { done(); throw err; }).then(function (t) {
+      try { return JSON.parse(t); }
+      catch (e) { throw new Error('bad response: ' + String(t).slice(0, 120)); }
     });
   }
 
   function apiGetHealth() {
     if (!hasFetch()) { return Promise.reject(new Error('fetch 없음')); }
-    return fetch(S.url + (S.url.indexOf('?') >= 0 ? '&' : '?') + 'action=health&t=' + Date.now())
-      .then(function (r) { return r.text(); })
+    var opt = {};
+    var timer = 0, ctl = null;
+    if (typeof AbortController === 'function') {
+      ctl = new AbortController();
+      opt.signal = ctl.signal;
+      timer = setTimeout(function () { try { ctl.abort(); } catch (e) {} }, FETCH_TIMEOUT_MS);
+    }
+    var done = function () { if (timer) { clearTimeout(timer); timer = 0; } };
+    return fetch(S.url + (S.url.indexOf('?') >= 0 ? '&' : '?') + 'action=health&t=' + Date.now(), opt)
+      .then(function (r) { done(); return r.text(); }, function (e) { done(); throw e; })
       .then(function (t) {
         var j = JSON.parse(t);
         if (!j || !j.ok) { throw new Error((j && j.message) || 'not ok'); }
@@ -750,8 +1041,19 @@
     if (!/^https?:\/\//.test(S.url) || !hasFetch()) { setDot(false); return; }
     apiGetHealth().then(function (j) {
       setDot(true);
+      setTodayChip(j && j.todayPunches);
       if (S.screen === 'settings') { $('set-status').textContent = T('testOk', { v: j.version || '?', t: j.serverTimeJst || '' }); }
+      // 통신이 돌아왔으면 밀린 打刻을 보낸다
+      if (S.queue.length) { flushQueue(false); }
     }).catch(function () { setDot(false); });
+  }
+
+  /** 오늘 打刻 건수 — 이름 없이 숫자만 (기록이 살아 있는지 확인용) */
+  function setTodayChip(n) {
+    var el = $('today-chip');
+    if (!el) { return; }
+    if (typeof n !== 'number' || !isFinite(n)) { el.textContent = ''; return; }
+    el.textContent = T('todayCount', { n: n });
   }
 
   function setDot(ok) {
@@ -764,6 +1066,16 @@
   function setBusy(on) {
     S.busy = !!on;
     $('busy').classList.toggle('on', !!on);
+  }
+
+  var toastTimer = 0;
+  function showToast(text) {
+    var el = $('toast');
+    if (!el || !text) { return; }
+    el.textContent = text;
+    el.classList.add('on');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('on'); }, 4000);
   }
 
   /* ============================================================
@@ -785,17 +1097,63 @@
   }
 
   /* ============================================================
-   * 화면 꺼짐 방지 / 전체화면
+   * 화면 꺼짐 방지 (Wake Lock) — 풀리면 다시 잡고, 안 되면 안내
    * ============================================================ */
   var wakeLock = null;
-  function keepAwake() {
-    try {
-      if (!navigator.wakeLock || !navigator.wakeLock.request) { return; }
-      navigator.wakeLock.request('screen').then(function (l) { wakeLock = l; }).catch(function () {});
-    } catch (e) {}
+
+  function wakeSupported() {
+    return !!(navigator.wakeLock && typeof navigator.wakeLock.request === 'function');
   }
+
+  function renderWakeChip() {
+    var el = $('wake-chip');
+    if (!el) { return; }
+    if (S.wakeState === 'unsupported') {
+      el.textContent = T('wakeHint');
+      el.classList.remove('hidden');
+      el.classList.add('warn');
+    } else if (S.wakeState === 'off') {
+      el.textContent = T('wakeOff');
+      el.classList.remove('hidden');
+      el.classList.add('warn');
+    } else {
+      el.textContent = '';
+      el.classList.add('hidden');
+    }
+  }
+
+  function keepAwake() {
+    if (!wakeSupported()) { S.wakeState = 'unsupported'; renderWakeChip(); return; }
+    if (wakeLock && !wakeLock.released) { S.wakeState = 'ok'; renderWakeChip(); return; }
+    try {
+      navigator.wakeLock.request('screen').then(function (l) {
+        wakeLock = l;
+        S.wakeState = 'ok';
+        renderWakeChip();
+        try {
+          l.addEventListener('release', function () {
+            wakeLock = null;
+            if (document.visibilityState === 'visible') { S.wakeState = 'off'; renderWakeChip(); }
+          });
+        } catch (e) {}
+      }).catch(function () {
+        wakeLock = null;
+        S.wakeState = 'off';
+        renderWakeChip();
+      });
+    } catch (e) {
+      S.wakeState = 'off';
+      renderWakeChip();
+    }
+  }
+
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible') { keepAwake(); }
+    if (document.visibilityState === 'visible') {
+      keepAwake();
+      // 화면이 돌아왔는데 스캔 화면이 비어 있으면 카메라를 다시 붙인다
+      if (S.screen === 'scan' && !cam.stream) { restartCamera('visible'); }
+      if (S.queue.length) { flushQueue(false); }
+    }
   });
 
   function goFullscreen() {
@@ -830,6 +1188,7 @@
     $('set-pw').value = '';
     $('set-status').textContent = '';
     show('settings');
+    renderQueueChip();
   }
 
   function saveSettings() {
@@ -857,21 +1216,29 @@
    * ============================================================ */
   function bind() {
     $('scr-idle').addEventListener('click', function (ev) {
-      if (ev.target && ev.target.id === 'btn-gear') { return; }
+      if (ev.target && (ev.target.id === 'btn-gear' || ev.target.id === 'queue-chip')) { return; }
       goFullscreen();
       keepAwake();
       beginScan();
     });
     $('btn-gear').addEventListener('click', function (ev) { ev.stopPropagation(); openGate(); });
-    $('btn-cancel').addEventListener('click', function () { stopCamera(); show('idle'); });
+    $('queue-chip').addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      flushQueue(true);
+    });
+    $('btn-cancel').addEventListener('click', function () { stopCamera(); stopCamWatch(); show('idle'); });
     $('btn-switch-cam').addEventListener('click', function (ev) { ev.stopPropagation(); switchCamera(); });
-    $('btn-retry').addEventListener('click', function () { beginScan(); });
+    $('btn-retry').addEventListener('click', function () {
+      if (S.retryMode === 'flush') { flushQueue(true); show('idle'); }
+      else { beginScan(); }
+    });
     $('btn-close').addEventListener('click', function () { show('idle'); });
     $('gate-ok').addEventListener('click', gateOk);
     $('gate-cancel').addEventListener('click', closeGate);
     $('gate-input').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { gateOk(); } });
     $('btn-save-set').addEventListener('click', saveSettings);
     $('btn-close-set').addEventListener('click', function () { show('idle'); });
+    $('btn-flush-now').addEventListener('click', function () { flushQueue(true); });
     $('btn-test').addEventListener('click', function () {
       var url = String($('set-url').value || '').trim();
       if (!/^https?:\/\//.test(url)) { $('set-status').textContent = 'URL을 입력하세요'; return; }
@@ -880,6 +1247,7 @@
       apiGetHealth().then(function (j) {
         $('set-status').textContent = T('testOk', { v: j.version || '?', t: j.serverTimeJst || '' });
         setDot(true);
+        setTodayChip(j && j.todayPunches);
         S.url = prev;
       }).catch(function (e) {
         $('set-status').textContent = T('testFail', { m: String(e && e.message ? e.message : e).slice(0, 80) });
@@ -889,16 +1257,23 @@
     $('btn-save-pw').addEventListener('click', savePw);
     $('btn-reset').addEventListener('click', function () {
       if (!window.confirm(T('resetConfirm'))) { return; }
-      lsDel(LSK.url); lsDel(LSK.lang); lsDel(LSK.pw); lsDel(LSK.cam);
-      S.url = ''; S.lang = 'ja'; cam.deviceId = '';
+      lsDel(LSK.url); lsDel(LSK.lang); lsDel(LSK.pw); lsDel(LSK.cam); lsDel(LSK.queue);
+      S.url = ''; S.lang = 'ja'; cam.deviceId = ''; S.queue = [];
       $('set-url').value = ''; $('set-lang').value = 'ja'; $('set-pw').value = '';
       applyLang();
       $('set-status').textContent = T('saved');
       updateCfgWarn();
     });
     document.addEventListener('keydown', function (ev) {
-      if (S.screen === 'scan' && ev.key === 'Escape') { stopCamera(); show('idle'); }
+      S.lastActive = Date.now();
+      if (S.screen === 'scan' && ev.key === 'Escape') { stopCamera(); stopCamWatch(); show('idle'); }
     });
+    document.addEventListener('pointerdown', function () {
+      S.lastActive = Date.now();
+      if (document.visibilityState === 'visible') { keepAwake(); }
+    });
+    window.addEventListener('online', function () { flushQueue(false); checkHealth(); });
+    window.addEventListener('offline', function () { setDot(false); });
   }
 
   /* ============================================================
@@ -906,6 +1281,7 @@
    * ============================================================ */
   function init() {
     loadConfig();
+    loadQueue();
     bind();
     applyLang();
     tickClock();
@@ -913,6 +1289,22 @@
     checkHealth();
     clearInterval(S.healthTimer);
     S.healthTimer = setInterval(checkHealth, 5 * 60 * 1000);
+    // 화면 꺼짐 방지: 시작 시 한 번, 이후 30초마다 유지
+    keepAwake();
+    setInterval(function () {
+      if (document.visibilityState === 'visible') { keepAwake(); }
+    }, 30000);
+    // 미전송 큐 재전송: 30초마다 + 통신 복구 시
+    setInterval(flushIfPossible, FLUSH_INTERVAL_MS);
+    setTimeout(function () { flushQueue(false); }, 1500);
+    // 오래 켜 둔 기기 자동 새로고침 (대기화면 + 미전송 없음일 때만)
+    setInterval(function () {
+      if (S.screen !== 'idle' || S.queue.length || document.visibilityState !== 'visible') { return; }
+      if (Date.now() - S.lastActive > KIOSK_RELOAD_MS) {
+        S.lastActive = Date.now();
+        try { location.reload(); } catch (e) {}
+      }
+    }, 5 * 60 * 1000);
     show('idle');
     if (window.QRTC && QRTC.hasStrongRandom && !QRTC.hasStrongRandom()) {
       if (window.console) { console.warn('crypto.getRandomValues 없음'); }
