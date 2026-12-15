@@ -618,7 +618,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <div id="print-root"></div>
 </main>
 
-<script src="lib/qr-tc-core.js?v=1.8.0b"></script>
+<script src="lib/qr-tc-core.js?v=1.8.0c"></script>
 <script src="lib/qrcode-generator.js"></script>
 <script>
 (function () {
@@ -1433,7 +1433,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       '<div class="box"><div class="lab">管理者確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
       '</div>' +
       '<p class="doc-note">※ QR 打刻記録（出勤・退勤・勤務時間・深夜）と勤怠区分（年休・欠勤など）をもとに作成。' +
-      '所定 ' + att.dayMinutes + '分/日（' + (att.dayMinutes / 60) + '時間）・休憩自動控除 ' + esc(QRTC.BREAK_LABEL_JA[att.breakMode] || '') +
+      '所定 ' + att.dayMinutes + '分/日（' + (att.dayMinutes / 60) + '時間）・休憩自動控除 ' + esc((QRTC.BREAK_LABEL_JA || QRTC.BREAK_LABEL || {})[att.breakMode] || '') +
       '・月 ' + (att.limit60 / 60) + '時間超を 月60H超時 として数えています（割増率は含みません）。' +
       '深夜は 22:00～翌05:00 の時間帯分のみ。休憩・残業代・有給の単価は給与明細書で計算します。</p>';
     return el;
@@ -1779,7 +1779,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         { label: '現金支給額', text: yen(p.cashPay) }
       ]) +
       '<p class="p-note">※ QR 打刻記録と勤怠区分から自動計算（1日所定 ' + att.dayMinutes + '分・休憩自動控除 ' +
-      esc(QRTC.BREAK_LABEL_JA[att.breakMode] || '') + '）。法外残業 ' + (p.settings.rates.overtime) + '倍・月60H超 ' +
+      esc((QRTC.BREAK_LABEL_JA || QRTC.BREAK_LABEL || {})[att.breakMode] || '') + '）。法外残業 ' + (p.settings.rates.overtime) + '倍・月60H超 ' +
       (p.settings.rates.over60) + '倍・深夜 ' + (p.settings.rates.night) + '倍・休日 ' + (p.settings.rates.holiday) +
       '倍。健康保険・年金・雇用保険・所得税は会社の実際の金額を入力した値です（自動計算なし）。</p>' +
       '<div class="p-sign"><div class="box">受取人 署名</div><div class="box">支給責任者 署名</div></div>';
