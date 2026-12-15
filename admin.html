@@ -63,6 +63,7 @@
   /* 월별 마감표(月次出勤簿) A4 (v1.5) */
   #monthly-root{display:flex;flex-direction:column;gap:18px;align-items:center}
   .doc{background:#fff;color:#000;width:210mm;min-height:297mm;padding:10mm 11mm;box-shadow:0 4px 18px rgba(0,0,0,.4);
+    display:flex;flex-direction:column;
     font-family:"Noto Sans JP","Yu Gothic","Hiragino Kaku Gothic ProN","Meiryo",sans-serif;font-size:9pt;line-height:1.35}
   .doc .doc-t{font-size:17pt;text-align:center;margin:0 0 4mm;letter-spacing:.18em;font-weight:700}
   .doc .meta{width:100%;border-collapse:collapse;margin-bottom:3mm;font-size:9pt;table-layout:fixed}
@@ -77,7 +78,7 @@
   .doc .mt tr.sun td{background:#fdf3f3;color:#a33}
   .doc .mt tr.sat td{background:#eef4ff;color:#046}
   .doc .mt tr.total td{background:#f6f6f6;font-weight:700;font-size:8pt}
-  .doc .sign{display:flex;gap:6mm;margin-top:4mm}
+  .doc .sign{display:flex;gap:6mm;margin-top:auto;padding-top:5mm}
   .doc .sign .box{flex:1;border:1px solid #333;padding:2mm 2.5mm;min-height:20mm;font-size:8.5pt}
   .doc .sign .lab{font-weight:700;margin-bottom:1.5mm}
   .doc .sign .sig-line{border-bottom:1px solid #333;height:9mm;margin-bottom:1.5mm}
@@ -104,7 +105,7 @@
     /* 월별 마감표 인쇄 — 화면의 흰 종이를 그대로 A4 한 장씩 */
     body.pm-monthly #print-root,body.pm-monthly #print-opts{display:none !important}
     body.pm-monthly #monthly-root{gap:0}
-    body.pm-monthly .doc{box-shadow:none;width:auto;min-height:auto;padding:8mm 9mm;margin:0;
+    body.pm-monthly .doc{box-shadow:none;width:auto;min-height:274mm;padding:8mm 9mm;margin:0;
       page-break-after:always;break-after:page}
     body.pm-monthly .doc:last-child{page-break-after:auto;break-after:auto}
     @page{size:A4 portrait;margin:0}
