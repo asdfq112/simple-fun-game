@@ -1,9 +1,9 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.2.1
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.3.0
  * ============================================================
  *  구성
- *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계"
+ *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계" / "월별 합계" / "연도별 합계"
  *   - 이 스크립트를 웹앱으로 배포(실행: 나 / 액세스: 모든 사용자)하면
  *     태블릿(index.html)이 JSON으로 打刻을 보낸다.
  *
@@ -13,6 +13,16 @@
  *   3) 편집기에서 setup() 한 번 실행 → 탭·머리글·샘플 5명·서식 준비
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
+ *
+ *  v1.3.0 변경 (지윤 님 요청: "더해서 월별, 연도별로도 나누어서 확인할 수 있는 기능을 추가하면 좋겠는데")
+ *   1. 근무집계에 '연도'(H열)·'연월'(I열) 칸을 더했다(7열 → 9열). 근무일에서 자동으로 채운다.
+ *      월별·연도별 합계가 이 두 칸을 기준으로 세므로, 시트에서 필터·피벗으로도 바로 나눠 볼 수 있다.
+ *   2. '월별 합계' 탭 — 연월(2026-12) × 사번: 근무횟수 · 총 근무시간(분) · 총 근무시간(시간)
+ *      '연도별 합계' 탭 — 연도(2026) × 사번: 같은 항목.
+ *      둘 다 COUNTIFS/SUMIFS 수식이라 타각이 들어오는 즉시 숫자가 올라간다. (새 달·새 해가 시작되면 줄이 자동 생성)
+ *   3. 시트를 열면 'QR 출퇴근' 메뉴가 생긴다 — 합계 새로고침 · 처음 준비 · 자체 점검.
+ *   4. onEdit — 관리자가 근무집계를 손으로 고치면 그 줄의 '연도'·'연월'을 다시 채운다(시트에 붙은 스크립트일 때만).
+ *   5. setup()이 기존 시트에서도 두 탭을 만들고 '연도'·'연월' 빈칸을 채운다. 이미 쌓인 기록은 건드리지 않는다.
  *
  *  v1.2.1 변경 (지윤 님 요청: "근무시간은 분단위로 기록하고 타각 시간도 초 단위는 필요없어 분단위로 간다")
  *   1. 타각 시각은 분 단위까지 — 打刻로그 '일시(JST)', 근무집계 '출근시각'·'퇴근시각', 메일 본문,
@@ -58,6 +68,8 @@ var CFG = {
   SHEET_LOG: '打刻로그',
   SHEET_WORK: '근무집계',           // v1.2 신규: 출근-퇴근 짝과 근무시간
   SHEET_TOTAL: '직원별 합계',       // v1.2 신규: 사번별 합계
+  SHEET_MONTH: '월별 합계',         // v1.3 신규: 연월 × 사번 합계
+  SHEET_YEAR: '연도별 합계',        // v1.3 신규: 연도 × 사번 합계
   REQUIRE_PIN: false,              // false면 QR만으로 打刻 (직원 PIN 입력 없음)
   SEND_MAIL: true,                 // 본인 메일로 打刻 알림
   MAIL_SENDER_NAME: 'QR 출퇴근',
@@ -67,13 +79,15 @@ var CFG = {
   PIN_FAIL_WINDOW_SEC: 600,        // 실패 횟수 집계 창 10분
   PIN_LOCK_SEC: 300,               // 잠금 5분
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
-  VERSION: '1.2.1'
+  VERSION: '1.3.0'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
 var LOG_HEADER = ['일시(JST)', '사번', '이름', '구분'];                                   // v1.2: 4열
-var WORK_HEADER = ['근무일', '사번', '이름', '출근시각', '퇴근시각', '근무시간(분)', '근무시간(시간)'];   // v1.2.1: 근무시간 → 분 단위 정수
+var WORK_HEADER = ['근무일', '사번', '이름', '출근시각', '퇴근시각', '근무시간(분)', '근무시간(시간)', '연도', '연월'];   // v1.2.1: 근무시간 분 단위 / v1.3: 연도·연월 추가
 var TOTAL_HEADER = ['사번', '이름', '총 근무횟수', '총 근무시간(분)', '총 근무시간(시간)'];            // v1.2.1: 총 근무시간(분) 추가
+var MONTH_HEADER = ['연월', '사번', '이름', '근무횟수', '총 근무시간(분)', '총 근무시간(시간)'];        // v1.3: 월별 합계
+var YEAR_HEADER = ['연도', '사번', '이름', '근무횟수', '총 근무시간(분)', '총 근무시간(시간)'];         // v1.3: 연도별 합계
 
 /* ============================================================
  * 1. 순수 로직 (Apps Script API를 쓰지 않는다 → Node에서 단위 테스트함)
@@ -244,6 +258,26 @@ function shiftDate_(timeJst) {
 }
 
 /**
+ * 근무일/타각 문자열 → 연월('2026-12'). 형식이 아니면 ''.
+ * Date 셀(관리자가 손으로 날짜를 넣은 경우)도 받아 준다.
+ */
+function monthOfJst_(v) {
+  var s = (v instanceof Date) ? formatJst_(v) : String(v == null ? '' : v).trim();
+  var m = /^(\d{4})-(\d{2})/.exec(s);
+  if (!m) { return ''; }
+  var mo = +m[2];
+  if (!(mo >= 1 && mo <= 12)) { return ''; }
+  return m[1] + '-' + m[2];
+}
+
+/** 근무일/타각 문자열 → 연도('2026'). 형식이 아니면 ''. */
+function yearOfJst_(v) {
+  var s = (v instanceof Date) ? formatJst_(v) : String(v == null ? '' : v).trim();
+  var m = /^(\d{4})-/.exec(s);
+  return m ? m[1] : '';
+}
+
+/**
  * 출근시각·퇴근시각(JST 문자열) → 근무시간.
  * 자정을 넘기는 야간근무도 밀리초 차이로 계산한다 (예: 22:00 → 다음날 06:00 = 8시간).
  * 반환: { ms, minutes, hours, text: '8시간 05분' } | null(형식 오류·역순)
@@ -280,6 +314,96 @@ function durationTextToMinutes_(v) {
   if (!m) { m = /^(\d{1,3}):(\d{2})$/.exec(s); }
   if (!m) { return null; }
   return (+m[1]) * 60 + (+m[2]);
+}
+
+/**
+ * 기간 목록 뽑기 (v1.3) — 근무집계 행들에서 '2026-12' 또는 '2026' 같은 기간을 모아
+ * 내림차순(최근이 위)으로 돌려준다. keyFn(행) 이 기간 문자열을 만든다.
+ */
+function collectPeriods_(rows, keyFn) {
+  var seen = {}, out = [];
+  rows = rows || [];
+  for (var i = 0; i < rows.length; i++) {
+    var k = String(keyFn(rows[i] || []) || '').trim();
+    if (!k || seen[k]) { continue; }
+    seen[k] = true;
+    out.push(k);
+  }
+  out.sort();
+  out.reverse();                                   // '2026-12' > '2026-11' > '2026-01' > '2025-12'
+  return out;
+}
+
+/**
+ * 한 기간(연월 또는 연도)의 직원별 합계 — 시트에 넣는 COUNTIFS/SUMIFS 와 **같은 규칙**의 참조 구현 (v1.3).
+ *   근무횟수 = 그 사번·그 기간의 줄 중 '퇴근시각'이 채워진 줄 수(미퇴근 줄은 빼고 센다 — 수식의 "<>" 와 같음)
+ *   총 근무시간(분) = 그 사번·그 기간 '근무시간(분)' 합
+ * 반환: { 'E001': { count, minutes, hours } } — hours 는 분÷60 (소수 둘째 자리)
+ */
+function sumPeriodRows_(rows, period, keyFn) {
+  var out = {};
+  rows = rows || [];
+  var want = String(period == null ? '' : period).trim();
+  if (!want) { return out; }
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i] || [];
+    if (String(keyFn(r) || '').trim() !== want) { continue; }
+    var id = String(r[1] == null ? '' : r[1]).trim();
+    if (!id) { continue; }
+    var acc = out[id] || (out[id] = { count: 0, minutes: 0, hours: 0 });
+    var outStr = (r[4] instanceof Date) ? formatJst_(r[4]) : String(r[4] == null ? '' : r[4]).trim();
+    if (outStr) { acc.count++; }
+    var min = durationTextToMinutes_(r[5]);
+    if (min != null) { acc.minutes += min; }
+  }
+  for (var k in out) {
+    if (out.hasOwnProperty(k)) { out[k].hours = Math.round(out[k].minutes / 60 * 100) / 100; }
+  }
+  return out;
+}
+
+/**
+ * 기간별 표에 넣을 직원 목록 — 직원 명부 순서대로, 명부에 없는 사번(퇴사자 등)은 뒤에 붙인다.
+ * empList: [['E001','山田 太郎'], ...] · rows: 근무집계 데이터 행
+ */
+function periodEmployees_(empList, rows) {
+  var out = [], seen = {};
+  empList = empList || [];
+  for (var i = 0; i < empList.length; i++) {
+    var r = empList[i] || [];
+    var id = String(r[0] == null ? '' : r[0]).trim();
+    if (!id || seen[id]) { continue; }
+    seen[id] = true;
+    out.push({ id: id, name: String(r[1] == null ? '' : r[1]).trim() });
+  }
+  rows = rows || [];
+  for (var j = 0; j < rows.length; j++) {
+    var w = rows[j] || [];
+    var wid = String(w[1] == null ? '' : w[1]).trim();
+    if (!wid || seen[wid]) { continue; }
+    seen[wid] = true;
+    out.push({ id: wid, name: String(w[2] == null ? '' : w[2]).trim() });
+  }
+  return out;
+}
+
+/** 기간별 표의 '근무횟수' 수식 — 그 사번·그 기간 · 퇴근시각이 있는 줄 (v1.3) */
+function periodCountFormula_(periodCol, rn) {
+  var q = "'" + CFG.SHEET_WORK + "'";
+  return '=COUNTIFS(' + q + '!$B:$B, $B' + rn + ', ' + q + '!$E:$E, "<>", ' +
+    q + '!$' + periodCol + ':$' + periodCol + ', $A' + rn + ')';
+}
+
+/** 기간별 표의 '총 근무시간(분)' 수식 — SUMIFS (v1.3) */
+function periodMinutesFormula_(periodCol, rn) {
+  var q = "'" + CFG.SHEET_WORK + "'";
+  return '=SUMIFS(' + q + '!$F:$F, ' + q + '!$B:$B, $B' + rn + ', ' +
+    q + '!$' + periodCol + ':$' + periodCol + ', $A' + rn + ')';
+}
+
+/** 기간별 표의 '총 근무시간(시간)' 수식 — 분÷60 (v1.3) */
+function periodHoursFormula_(rn) {
+  return '=IF($E' + rn + '="", "", ROUND($E' + rn + ' / 60, 2))';
 }
 
 /** 일본어 메일 제목 — 예: [打刻] 09:01 出勤（山田 太郎） */
@@ -386,6 +510,14 @@ function handlePunch_(payload, ctx) {
   }
   if (paired === 'orphan') { warnings.push('shift: 짝이 되는 출근 기록이 없어 퇴근만 기록했습니다.'); }
 
+  // v1.3: 새 달·새 해가 시작되어 '월별 합계'·'연도별 합계'에 그 기간 줄이 없으면 만들어 둔다.
+  // (실패해도 打刻 자체는 성공 — 다음 새로고침에서 다시 만들어진다)
+  try {
+    if (ctx.ensurePeriods_) { ctx.ensurePeriods_(rec.timeJst); }
+  } catch (ePeriod) {
+    warnings.push('period: ' + ePeriod);
+  }
+
   var mailSent = false;
   if (emp.email && cfg.SEND_MAIL && ctx.notify_) {
     try {
@@ -483,6 +615,9 @@ function health_() {
   } catch (e) {
     out.ok = false; out.code = 'SHEET_ERROR'; out.message = String(e);
   }
+  // v1.3 탭은 없을 수도 있으므로 따로 읽는다(없으면 null — 구버전 시트에 setup 전)
+  try { out.monthRows = Math.max(0, sheet_(CFG.SHEET_MONTH).getLastRow() - 1); } catch (e2) { out.monthRows = null; }
+  try { out.yearRows = Math.max(0, sheet_(CFG.SHEET_YEAR).getLastRow() - 1); } catch (e3) { out.yearRows = null; }
   return out;
 }
 
@@ -569,9 +704,12 @@ function appendLog_(rec) {
   sheet_(CFG.SHEET_LOG).appendRow([rec.timeJst, rec.id, rec.name, rec.kind]);
 }
 
-/** 근무집계: 출근 줄 열기 */
+/** 근무집계: 출근 줄 열기 (v1.3: 연도·연월도 함께 적는다) */
 function appendShift_(rec) {
-  sheet_(CFG.SHEET_WORK).appendRow([shiftDate_(rec.timeJst), rec.id, rec.name, rec.timeJst, '', '', '']);
+  sheet_(CFG.SHEET_WORK).appendRow([
+    shiftDate_(rec.timeJst), rec.id, rec.name, rec.timeJst, '', '', '',
+    yearOfJst_(rec.timeJst), monthOfJst_(rec.timeJst)
+  ]);
 }
 
 /**
@@ -599,7 +737,8 @@ function closeShift_(rec) {
       return { matched: true, row: row, minutes: d ? d.minutes : null, hours: d ? d.hours : null };
     }
   }
-  sh.appendRow([shiftDate_(rec.timeJst), rec.id, rec.name, '', rec.timeJst, '', '']);
+  sh.appendRow([shiftDate_(rec.timeJst), rec.id, rec.name, '', rec.timeJst, '', '',
+    rec.timeJst ? yearOfJst_(rec.timeJst) : '', rec.timeJst ? monthOfJst_(rec.timeJst) : '']);
   return { matched: false, orphan: true };
 }
 
@@ -651,7 +790,8 @@ function realCtx_() {
     closeShift_: closeShift_,
     notify_: sendMail_,
     getPinState_: getPinState_,
-    setPinState_: setPinState_
+    setPinState_: setPinState_,
+    ensurePeriods_: ensurePeriodRows_
   };
 }
 
@@ -715,25 +855,36 @@ function setup() {
   work.getRange('D2:E').setNumberFormat('@');       // 출근·퇴근시각 글자 그대로
   work.getRange('F2:F').setNumberFormat('0');       // 근무시간(분) 정수
   work.getRange('G2:G').setNumberFormat('0.00');    // 근무시간(시간) 소수 둘째 자리
+  work.getRange('H2:I').setNumberFormat('@');       // 연도·연월 글자 그대로 (v1.3)
   work.setFrozenRows(1);
+  var periodFilled = (work.getLastRow() > 1) ? migrateWorkPeriods_(work) : 0;   // v1.3: 연도·연월 빈칸 채우기
 
   // --- 직원별 합계 탭 (v1.2 신규, 수식) ---
   var totalRows = syncTotals_(ss);
+  // --- 월별·연도별 합계 탭 (v1.3 신규, 수식) ---
+  var monthRows = syncPeriodTotals_(ss, 'month');
+  var yearRows = syncPeriodTotals_(ss, 'year');
 
   var msg = '준비 완료. 직원 ' + Math.max(0, emp.getLastRow() - 1) + '명, 로그 ' + Math.max(0, log.getLastRow() - 1) +
-    '행, 근무집계 ' + Math.max(0, work.getLastRow() - 1) + '행, 합계 ' + totalRows + '명.' +
+    '행, 근무집계 ' + Math.max(0, work.getLastRow() - 1) + '행, 합계 ' + totalRows + '명, 월별 ' + monthRows +
+    '줄, 연도별 ' + yearRows + '줄.' +
     (migrated ? ' (打刻로그를 4열로 정리했습니다)' : '') +
-    (workConverted ? ' (근무집계 근무시간 ' + workConverted + '줄을 분 단위로 바꿨습니다)' : '');
+    (workConverted ? ' (근무집계 근무시간 ' + workConverted + '줄을 분 단위로 바꿨습니다)' : '') +
+    (periodFilled ? ' (근무집계 연도·연월 ' + periodFilled + '줄을 채웠습니다)' : '');
   Logger.log(msg);
   return msg;
 }
 
 /**
- * 직원별 합계 탭을 직원 명부에 맞춰 다시 채운다 (수식).
- * 직원을 새로 추가한 뒤 이 함수를 한 번 실행하면 합계 줄이 늘어난다.
+ * 합계 탭을 전부 다시 맞춘다 — 직원별 합계 · 월별 합계 · 연도별 합계 (수식).
+ * 직원을 새로 추가하거나 근무집계를 손으로 고친 뒤 이 함수를 한 번 실행하면 된다.
  */
 function refreshTotals() {
-  var msg = '합계 ' + syncTotals_(ss_()) + '명 갱신.';
+  var ss = ss_();
+  var n = syncTotals_(ss);
+  var m = syncPeriodTotals_(ss, 'month');
+  var y = syncPeriodTotals_(ss, 'year');
+  var msg = '합계 ' + n + '명, 월별 ' + m + '줄, 연도별 ' + y + '줄 갱신.';
   Logger.log(msg);
   return msg;
 }
@@ -807,6 +958,184 @@ function syncTotals_(ss) {
 }
 
 /**
+ * '월별 합계' / '연도별 합계' 탭을 근무집계 데이터에 맞춰 다시 채운다 (v1.3, 수식).
+ *   kind = 'month' → 연월(2026-12) × 사번 · 'year' → 연도(2026) × 사번
+ *   기간은 근무집계 '근무일'에서 뜯어(최근 달·해가 위), 직원은 명부 순서대로.
+ *   숫자는 COUNTIFS/SUMIFS 수식이라 타각이 들어오면 바로 올라간다.
+ * 반환: 쓴 줄 수
+ */
+function syncPeriodTotals_(ss, kind) {
+  var isMonth = String(kind == null ? '' : kind).trim() !== 'year';
+  var sheetName = isMonth ? CFG.SHEET_MONTH : CFG.SHEET_YEAR;
+  var header = isMonth ? MONTH_HEADER : YEAR_HEADER;
+  var periodCol = isMonth ? 'I' : 'H';                 // 근무집계 연월(I) / 연도(H)
+
+  var sh = ss.getSheetByName(sheetName);
+  if (!sh) { sh = ss.insertSheet(sheetName); }
+
+  var work = ss.getSheetByName(CFG.SHEET_WORK);
+  var rows = [];
+  if (work && work.getLastRow() > 1) {
+    rows = work.getRange(2, 1, work.getLastRow() - 1, WORK_HEADER.length).getValues();
+  }
+  var keyFn = function (r) {
+    var day = cellToJstString_((r || [])[0]);         // 근무일(출근한 날짜) 기준
+    return isMonth ? monthOfJst_(day) : yearOfJst_(day);
+  };
+  var periods = collectPeriods_(rows, keyFn);
+  var emps = periodEmployees_(readEmployees_(ss), rows);
+
+  sh.getRange(1, 1, 1, header.length).setValues([header])
+    .setFontWeight('bold').setBackground('#eeeeee');
+  sh.setFrozenRows(1);
+  var need = periods.length * emps.length;
+  if (sh.getMaxRows() < need + 1) {
+    sh.insertRowsAfter(sh.getMaxRows(), need + 1 - sh.getMaxRows());
+  }
+  sh.getRange(2, 1, Math.max(1, sh.getMaxRows() - 1), header.length).clearContent();
+  // 연월·연도·사번은 글자 그대로 — 값보다 먼저 서식을 잡아야 '2026-12' 가 날짜로 바뀌지 않는다
+  sh.getRange('A2:A').setNumberFormat('@');
+  sh.getRange('B2:B').setNumberFormat('@');
+  sh.getRange('D2:D').setNumberFormat('0');           // 근무횟수
+  sh.getRange('E2:E').setNumberFormat('0');           // 총 근무시간(분)
+  sh.getRange('F2:F').setNumberFormat('0.00');        // 총 근무시간(시간)
+
+  var values = [];
+  for (var p = 0; p < periods.length; p++) {
+    for (var e = 0; e < emps.length; e++) {
+      var rn = values.length + 2;
+      values.push([
+        periods[p], emps[e].id, emps[e].name,
+        periodCountFormula_(periodCol, rn),
+        periodMinutesFormula_(periodCol, rn),
+        periodHoursFormula_(rn)
+      ]);
+    }
+  }
+  if (values.length) {
+    var body = sh.getRange(2, 1, values.length, header.length);
+    body.setValues(values);
+  }
+  return values.length;
+}
+
+/** 근무집계 '연도'·'연월'의 빈칸을 근무일에서 채운다 (손으로 고친 값은 그대로 둔다). 바꾼 줄 수 반환. */
+function migrateWorkPeriods_(sh) {
+  var last = sh.getLastRow();
+  if (last < 2) { return 0; }
+  var days = sh.getRange(2, 1, last - 1, 1).getValues();          // A=근무일
+  var target = sh.getRange(2, 8, last - 1, 2);                    // H=연도, I=연월
+  var cur = target.getValues();
+  var out = [], changed = 0;
+  for (var i = 0; i < days.length; i++) {
+    var day = cellToJstString_(days[i][0]);
+    var yHave = String(cur[i][0] == null ? '' : cur[i][0]).trim();
+    var mHave = String(cur[i][1] == null ? '' : cur[i][1]).trim();
+    var yOut = yHave || yearOfJst_(day);
+    var mOut = mHave || monthOfJst_(day);
+    if (yOut !== yHave || mOut !== mHave) { changed++; }
+    out.push([yOut, mOut]);
+  }
+  if (changed) { target.setValues(out); }
+  return changed;
+}
+
+/**
+ * 새 달·새 해가 처음 들어왔을 때 그 기간 줄을 만들어 둔다 (v1.3).
+ * 이미 그 기간 줄이 하나라도 있으면 아무것도 하지 않는다. 만든 탭 이름을 돌려준다.
+ */
+function ensurePeriodRows_(timeJst) {
+  var m = monthOfJst_(timeJst), y = yearOfJst_(timeJst);
+  if (!m || !y) { return ''; }
+  var ss = ss_();
+  var made = [];
+  if (!periodSheetHas_(ss, CFG.SHEET_MONTH, m)) {
+    syncPeriodTotals_(ss, 'month');
+    made.push(CFG.SHEET_MONTH);
+  }
+  if (!periodSheetHas_(ss, CFG.SHEET_YEAR, y)) {
+    syncPeriodTotals_(ss, 'year');
+    made.push(CFG.SHEET_YEAR);
+  }
+  return made.join(',');
+}
+
+/** 그 탭 A열(연월·연도)에 해당 값이 들어 있는 줄이 있는지 */
+function periodSheetHas_(ss, name, value) {
+  var want = String(value == null ? '' : value).trim();
+  if (!want) { return false; }
+  var sh = ss.getSheetByName(name);
+  if (!sh || sh.getLastRow() < 2) { return false; }
+  var vals = sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues();
+  for (var i = 0; i < vals.length; i++) {
+    var cell = vals[i][0];
+    var t = (cell instanceof Date) ? monthOfJst_(cell) : String(cell == null ? '' : cell).trim();
+    if (t === want) { return true; }
+    if (want.length === 4 && t.slice(0, 4) === want) { return true; }   // 연도 탭에서 Date로 읽힌 경우
+  }
+  return false;
+}
+
+/** 직원 명부의 ['사번','이름'] 목록 */
+function readEmployees_(ss) {
+  var emp = ss.getSheetByName(CFG.SHEET_EMPLOYEES);
+  if (!emp || emp.getLastRow() < 2) { return []; }
+  return emp.getRange(2, 1, emp.getLastRow() - 1, 2).getValues();
+}
+
+/* ------------------------------------------------------------------
+ * 시트 메뉴·편의 트리거 (v1.3)
+ * ------------------------------------------------------------------ */
+
+/** 시트를 열면 'QR 출퇴근' 메뉴가 생긴다 */
+function onOpen() {
+  try {
+    SpreadsheetApp.getUi().createMenu('QR 출퇴근')
+      .addItem('합계 새로고침 (월별·연도별 포함)', 'menuRefreshTotals_')
+      .addItem('처음 준비 (setup)', 'menuSetup_')
+      .addItem('자체 점검 (selfTest)', 'menuSelfTest_')
+      .addToUi();
+  } catch (e) { /* 웹앱 실행·UI 없는 환경에서는 그냥 넘어간다 */ }
+}
+
+function toast_(text) {
+  try { SpreadsheetApp.getActiveSpreadsheet().toast(String(text || ''), 'QR 출퇴근', 6); }
+  catch (e) { Logger.log(String(text || '')); }
+}
+
+function menuRefreshTotals_() { toast_(refreshTotals()); }
+function menuSetup_() { toast_(setup()); }
+function menuSelfTest_() {
+  var out = selfTest();
+  var fails = String(out).split('\n').filter(function (l) { return l.indexOf('FAIL') === 0; });
+  toast_(fails.length ? ('자체 점검 실패 ' + fails.length + '건 — 로그를 보세요') : '자체 점검 전부 OK');
+}
+
+/**
+ * (편의) 관리자가 근무집계를 손으로 고쳤을 때 그 줄의 '연도'·'연월'을 다시 채운다.
+ * 심플 트리거라 시트에 붙은(bound) 스크립트에서만 동작하고, 실패해도 조용히 넘어간다.
+ * 합계 탭 숫자는 수식이라 이 값이 채워지면 바로 맞춰진다.
+ */
+function onEdit(e) {
+  try {
+    var r = e && e.range;
+    if (!r) { return; }
+    var sh = r.getSheet();
+    if (!sh || sh.getName() !== CFG.SHEET_WORK) { return; }
+    var row = r.getRow();
+    if (row < 2) { return; }                       // 머리글
+    if (r.getColumn() > 7) { return; }             // 연도·연월(H:I)을 고칠 때는 건드리지 않는다(되돌이 방지)
+    var day = cellToJstString_(sh.getRange(row, 1).getValue());
+    var y = yearOfJst_(day), m = monthOfJst_(day);
+    if (!y || !m) { return; }
+    var cur = sh.getRange(row, 8, 1, 2).getValues()[0];
+    if (String(cur[0] == null ? '' : cur[0]).trim() !== y || String(cur[1] == null ? '' : cur[1]).trim() !== m) {
+      sh.getRange(row, 8, 1, 2).setValues([[y, m]]);   // 같은 값을 다시 쓰지 않아 되돌이 호출을 막는다
+    }
+  } catch (err) { /* 편의 기능 — 실패는 무시 */ }
+}
+
+/**
  * 32자 랜덤 토큰.
  * Utilities.getUuid() = UUID v4 는 122비트 무작위라 추측 불가능한 값으로 쓸 수 있다.
  * (Math.random 은 암호학적으로 안전하지 않으므로 토큰에 쓰지 않는다.)
@@ -822,11 +1151,15 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
-  t('설정: 버전 1.2.1', CFG.VERSION === '1.2.1');
+  t('설정: 버전 1.3.0', CFG.VERSION === '1.3.0');
   t('설정: PIN 없이 打刻 (REQUIRE_PIN=false)', CFG.REQUIRE_PIN === false);
   t('설정: 打刻로그 4열', LOG_HEADER.length === 4 && LOG_HEADER.join(',') === '일시(JST),사번,이름,구분');
-  t('설정: 근무집계 7열 · 근무시간(분)', WORK_HEADER.length === 7 && WORK_HEADER[5] === '근무시간(분)');
+  t('설정: 근무집계 9열 · 근무시간(분) · 연도·연월', WORK_HEADER.length === 9 &&
+    WORK_HEADER[5] === '근무시간(분)' && WORK_HEADER[7] === '연도' && WORK_HEADER[8] === '연월');
   t('설정: 직원별 합계 5열 · 총 근무시간(분)', TOTAL_HEADER.length === 5 && TOTAL_HEADER[3] === '총 근무시간(분)');
+  t('설정: 월별 합계 6열', MONTH_HEADER.join(',') === '연월,사번,이름,근무횟수,총 근무시간(분),총 근무시간(시간)');
+  t('설정: 연도별 합계 6열', YEAR_HEADER.join(',') === '연도,사번,이름,근무횟수,총 근무시간(분),총 근무시간(시간)');
+  t('설정: 기간 탭 이름', CFG.SHEET_MONTH === '월별 합계' && CFG.SHEET_YEAR === '연도별 합계');
   t('QR 파싱: PKL: 접두사 제거', parseQrPayload_('PKL:abcdef0123456789abcdef0123456789') === 'abcdef0123456789abcdef0123456789');
   t('QR 파싱: 이상한 문자열 거부', parseQrPayload_('hello world!') === '');
   t('출근/퇴근 토글', decideKind_('') === '출근' && decideKind_('출근') === '퇴근' && decideKind_('퇴근') === '출근');
@@ -843,6 +1176,50 @@ function selfTest() {
   t('야간근무(자정 넘김) 480분', !!dNight && dNight.minutes === 480 && dNight.text === '8시간 00분' && dNight.hours === 8);
   t('근무시간 역순은 계산 안 함', workDuration_('2026-12-15 17:00', '2026-12-15 09:00') === null);
   t('근무시간 칸 해석 (8시간 30분 → 510)', durationTextToMinutes_('8시간 30분') === 510 && durationTextToMinutes_(496) === 496 && durationTextToMinutes_('8:05') === 485);
+
+  // --- v1.3: 연월·연도·기간별 합계 ---
+  t('연월: 2026-12-15 09:01 → 2026-12', monthOfJst_('2026-12-15 09:01') === '2026-12');
+  t('연월: 연말 야간근무는 출근일 기준 (2026-12-31)', monthOfJst_('2026-12-31 23:30') === '2026-12');
+  t('연도: 2027-01-01 07:15 → 2027', yearOfJst_('2027-01-01 07:15') === '2027');
+  t('연월·연도: 형식 오류는 빈칸', monthOfJst_('') === '' && monthOfJst_('abc') === '' &&
+    monthOfJst_('2026-13-01') === '' && yearOfJst_('12/15') === '');
+  t('연월·연도: Date 셀도 읽음', monthOfJst_(new Date(Date.UTC(2026, 11, 15, 0, 0, 0))) === '2026-12' &&
+    yearOfJst_(new Date(Date.UTC(2026, 11, 15, 0, 0, 0))) === '2026');
+
+  var pRows = [
+    ['2026-12-15', 'E001', '테스트', '2026-12-15 09:00', '2026-12-15 17:30', 510, 8.5, '2026', '2026-12'],
+    ['2026-12-16', 'E001', '테스트', '2026-12-16 22:00', '2026-12-17 06:00', 480, 8, '2026', '2026-12'],
+    ['2026-12-18', 'E002', '둘째', '2026-12-18 09:00', '', '', '', '2026', '2026-12'],   // 미퇴근
+    ['2026-11-30', 'E001', '테스트', '2026-11-30 09:00', '2026-11-30 18:00', 540, 9, '2026', '2026-11'],
+    ['2027-01-05', 'E001', '테스트', '2027-01-05 09:00', '2027-01-05 17:00', 480, 8, '2027', '2027-01']
+  ];
+  var keyM = function (r) { return monthOfJst_((r || [])[0]); };
+  var keyY = function (r) { return yearOfJst_((r || [])[0]); };
+  t('기간 목록: 월 내림차순', collectPeriods_(pRows, keyM).join(',') === '2027-01,2026-12,2026-11',
+    collectPeriods_(pRows, keyM).join(','));
+  t('기간 목록: 연도 내림차순', collectPeriods_(pRows, keyY).join(',') === '2027,2026', collectPeriods_(pRows, keyY).join(','));
+
+  var sDec = sumPeriodRows_(pRows, '2026-12', keyM);
+  t('월 합계 2026-12 E001: 2회 990분 16.5시간', !!sDec['E001'] && sDec['E001'].count === 2 &&
+    sDec['E001'].minutes === 990 && sDec['E001'].hours === 16.5, JSON.stringify(sDec['E001']));
+  t('월 합계 2026-12 E002: 미퇴근은 횟수에서 뺀다(0회 0분)', !!sDec['E002'] && sDec['E002'].count === 0 && sDec['E002'].minutes === 0);
+  t('월 합계 2026-11 E001: 1회 540분', sumPeriodRows_(pRows, '2026-11', keyM)['E001'].count === 1 &&
+    sumPeriodRows_(pRows, '2026-11', keyM)['E001'].minutes === 540);
+  t('월 합계 2027-01 E001: 480분 (해가 다르면 따로)', !!sumPeriodRows_(pRows, '2027-01', keyM)['E001'] &&
+    sumPeriodRows_(pRows, '2027-01', keyM)['E001'].minutes === 480);
+  t('월 합계: 없는 기간은 빈 객체', Object.keys(sumPeriodRows_(pRows, '2026-10', keyM)).length === 0);
+  var sY26 = sumPeriodRows_(pRows, '2026', keyY);
+  t('연 합계 2026 E001: 3회 1,530분 25.5시간', sY26['E001'].count === 3 && sY26['E001'].minutes === 1530 && sY26['E001'].hours === 25.5,
+    JSON.stringify(sY26['E001']));
+  t('연 합계 2027 E001: 480분', sumPeriodRows_(pRows, '2027', keyY)['E001'].minutes === 480);
+
+  var pEmps = periodEmployees_([['E001', '테스트']], pRows);
+  t('기간 직원 목록: 명부 순서 + 명부에 없는 사번 추가', pEmps.length === 2 && pEmps[0].id === 'E001' && pEmps[1].id === 'E002');
+  t('월 합계 수식: 연월(I열) 기준 COUNTIFS', periodCountFormula_('I', 2) ===
+    '=COUNTIFS(\'근무집계\'!$B:$B, $B2, \'근무집계\'!$E:$E, "<>", \'근무집계\'!$I:$I, $A2)', periodCountFormula_('I', 2));
+  t('연도 합계 수식: 연도(H열) 기준 SUMIFS', periodMinutesFormula_('H', 3) ===
+    '=SUMIFS(\'근무집계\'!$F:$F, \'근무집계\'!$B:$B, $B3, \'근무집계\'!$H:$H, $A3)', periodMinutesFormula_('H', 3));
+  t('기간 합계 시간 수식', periodHoursFormula_(2) === '=IF($E2="", "", ROUND($E2 / 60, 2))');
   t('일본어 구분', kindJa_('출근') === '出勤' && kindJa_('퇴근') === '退勤');
   t('일본어 메일 제목', mailSubject_('출근', '2026-12-15 09:01', '山田 太郎') === '[打刻] 09:01 出勤（山田 太郎）');
   t('일본어 메일 본문 (분 단위)', mailBody_('퇴근', '2026-12-15 18:03', '山田 太郎') ===
