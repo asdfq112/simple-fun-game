@@ -1,6 +1,6 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.7.0
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.8.0
  * ============================================================
  *  구성
  *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계" / "월별 합계" / "연도별 합계"
@@ -13,6 +13,17 @@
  *   3) 편집기에서 setup() 한 번 실행 → 탭·머리글·샘플 5명·서식 준비
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
+ *
+ *  v1.8.0 변경 (지윤 님 요청: 회사 근태 요약표 · 연차 · 급여명세서)
+ *   1. 일별 근태 구분 — action=setDayStatus (관리자 키 · POST) / action=dayStatus (읽기).
+ *      하루에 出勤·年休(有給)·半休·欠勤·特休·特無·遅早·外出(분) 중 하나를 적는다.
+ *      시트에 탭을 더하지 않고 스크립트 속성(dayst:<YYYY-MM>)에 저장한다 → 6탭 구조·setup() 그대로.
+ *      action=monthly 응답에 dayStatuses 를 더해 admin 이 요약표를 바로 그린다.
+ *   2. CFG.WORK_MINUTES_PER_DAY(480) · BREAK_MODE(기본 none) · MONTH60_LIMIT_MIN(3600) —
+ *      근태 요약의 계산 기준 기본값. 실제 소정시간·휴게·잔업 규정은 회사마다 달라 admin 에서 고친다.
+ *   3. 급여명세서(給与明細書) 계산·PDF 는 화면 쪽(admin.html · qr-tc-core.js)에서 한다 —
+ *      서버는 기록과 근태 구분만 돌려주고, 금액·공제는 관리자가 넣은 값을 쓴다(요율 추측 금지).
+ *   4. 시트 구조(6탭)는 그대로다. setup() 재실행 불필요.
  *
  *  v1.7.0 변경 (지윤 님 요청: 마감일 · 심야근무 · 실수 방지 3종)
  *   1. 급여 마감일(締め日) — action=monthly 가 closingDay 를 받는다.
@@ -135,8 +146,11 @@ var CFG = {
   DEFAULT_CLOSING_DAY: 0,          // v1.7: 급여 마감일 기본값 — 0=말일(末日), 10/15/20/25
   NIGHT_START_HOUR: 22,            // v1.7: 심야(深夜) 시작 — 22:00
   NIGHT_END_HOUR: 5,               // v1.7: 심야 끝 — 다음날 05:00
+  WORK_MINUTES_PER_DAY: 480,       // v1.8: 1일 소정근로 8시간 — 근태 요약·급여명세서 기준
+  BREAK_MODE: 'none',              // v1.8: 휴게 자동 차감 — 'none'(0분) 'b45'(6시간초과 45분) 'b60'(8시간초과 60분)
+  MONTH60_LIMIT_MIN: 3600,         // v1.8: 월 잔업 60시간 초과 기준(분) — 月60H超時
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
-  VERSION: '1.7.0'
+  VERSION: '1.8.0'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
@@ -1176,6 +1190,9 @@ function doPost(e) {
     } else if (action === 'unlockMonth') {
       // v1.7: 마감 잠금 해제 — 관리자 키 필요
       out = withLock_(function () { return unlockMonthApi_(p); });
+    } else if (action === 'setDayStatus') {
+      // v1.8: 하루 근태 구분(年休·欠勤 등) 저장 — 관리자 키 필요
+      out = withLock_(function () { return setDayStatusApi_(p); });
     } else {
       out = fail_('UNKNOWN_ACTION', '알 수 없는 요청입니다: ' + action);
     }
@@ -1196,6 +1213,7 @@ function doGet(e) {
     else if (action === 'employees') { out = employeesApi_(p); }
     else if (action === 'today') { out = todayApi_(p); }
     else if (action === 'monthly') { out = monthlyApi_(p); }
+    else if (action === 'dayStatus') { out = dayStatusApi_(p); }
     else { out = fail_('UNKNOWN_ACTION', '알 수 없는 요청입니다: ' + action); }
   } catch (err) {
     try { Logger.log('doGet SERVER_ERROR: ' + ((err && err.stack) || err)); } catch (eLog) {}
@@ -1328,11 +1346,17 @@ function monthlyApi_(p) {
   var cd = normalizeClosingDay_((p && p.closingDay) != null ? p.closingDay : CFG.DEFAULT_CLOSING_DAY);
   var rep = buildMonthlyReport_(month, readWorkRows_(), readLogRowsWithNotes_(5000), readEmployees_(ss_()), empId, cd);
   var lock = lockOfPeriod_(rep.month, rep.closingDay);
+  // v1.8: 그 기간의 일별 근태 구분(年休·欠勤 등)도 함께 준다 — admin 이 요약표를 그릴 때 쓴다
+  var dayStatuses = {};
+  if (rep.period) {
+    try { dayStatuses = readDayStatusesForPeriod_(rep.period.startDate, rep.period.endDate); } catch (eDs) { dayStatuses = {}; }
+  }
   return {
     ok: true, code: 'OK', version: CFG.VERSION,
     month: rep.month, closingDay: rep.closingDay, period: rep.period,
     generatedJst: formatJst_(new Date()),
     locked: !!lock, lockedAt: lock ? String(lock.lockedAt || '') : '',
+    dayStatuses: dayStatuses,
     employees: rep.employees, totals: rep.totals
   };
 }
@@ -1560,6 +1584,222 @@ function unlockMonthApi_(p) {
  *   · 근무집계는 되돌린다 — 출근 취소=열린 줄 비우기, 퇴근 취소=퇴근·근무시간 비우기.
  *     이미 다른 打刻이 붙은 줄은 건드리지 않는다(workRollback:'kept').
  */
+/* ============================================================
+ * 3-B. 일별 근태 구분 (v1.8) — 年休·半休·欠勤·特休·特無·遅早·外出
+ *   시트 탭을 늘리지 않는다(6탭 구조 유지 · setup() 재실행 불필요).
+ *   스크립트 속성에만 적는다:
+ *     dayst:<YYYY-MM> = {"E001|2026-12-15":{"status":"年休","lateEarlyMin":0,"outingMin":0,"memo":""}}
+ *     daystIndex      = ['dayst:2026-12', …]  (목록용 색인)
+ *   하루에 한 상태만. ''(빈값) = '기록대로'. 기록이 비면 그 키를 지운다.
+ * ============================================================ */
+
+var DAY_STATUSES_ = ['', '出勤', '年休', '半休', '欠勤', '特休', '特無'];
+var DAYSTAT_PREFIX_ = 'dayst:';
+var DAYSTAT_INDEX_ = 'daystIndex';
+var DAY_STATUS_PAID_DAYS_ = { '年休': 1, '半休': 0.5, '特休': 1 };
+var DAY_STATUS_ALIAS_ = { '출근': '出勤', '연차': '年休', '반차': '半休', '결근': '欠勤', '특휴': '特休', '특무': '特無', '무급': '特無' };
+
+/** 어떤 표기든 7가지 중 하나로. 모르는 값은 '' (기록대로) */
+function normalizeDayStatus_(v) {
+  var s = String(v == null ? '' : v).trim();
+  if (!s) { return ''; }
+  for (var i = 0; i < DAY_STATUSES_.length; i++) {
+    if (DAY_STATUSES_[i] === s) { return s; }
+  }
+  return DAY_STATUS_ALIAS_[s] || '';
+}
+
+/** 근태 구분 한 줄 — { status, lateEarlyMin, outingMin, memo } */
+function normalizeDayRecord_(o) {
+  o = o || {};
+  var le = Math.round(Number(o.lateEarlyMin));
+  if (!isFinite(le) || le < 0) { le = 0; }
+  if (le > 1440) { le = 1440; }
+  var out = Math.round(Number(o.outingMin));
+  if (!isFinite(out) || out < 0) { out = 0; }
+  if (out > 1440) { out = 1440; }
+  return {
+    status: normalizeDayStatus_(o.status),
+    lateEarlyMin: le,
+    outingMin: out,
+    memo: String(o.memo == null ? '' : o.memo).replace(/[\r\n|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60)
+  };
+}
+
+function isBlankDayRecord_(r) {
+  return !r || (!r.status && !r.lateEarlyMin && !r.outingMin && !r.memo);
+}
+
+/** 'YYYY-MM-DD' → {y,m,d} (없는 날짜면 null) — 순수 */
+function dayInfoParts_(date) {
+  var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(date == null ? '' : date).trim());
+  if (!m) { return null; }
+  var y = +m[1], mo = +m[2], d = +m[3];
+  if (mo < 1 || mo > 12 || d < 1 || d > daysInMonth_(y, mo)) { return null; }
+  return { y: y, m: mo, d: d };
+}
+
+/** 저장 키 — 'E001|2026-12-15'. 형식이 틀리면 '' */
+function dayStatusKey_(empId, date) {
+  var id = String(empId == null ? '' : empId).trim();
+  var d = String(date == null ? '' : date).trim().slice(0, 10);
+  if (!id) { return ''; }
+  if (!dayInfoParts_(d)) { return ''; }
+  return id + '|' + d;
+}
+
+/** 아무 모양의 map → { '사번|날짜': record } (빈 값은 버린다) */
+function normalizeDayStatusMap_(obj) {
+  var out = {};
+  if (!obj || typeof obj !== 'object') { return out; }
+  Object.keys(obj).forEach(function (k) {
+    var m = /^([^|]+)\|(\d{4}-\d{2}-\d{2})$/.exec(String(k == null ? '' : k).trim());
+    if (!m) { return; }
+    var key = dayStatusKey_(m[1], m[2]);
+    if (!key) { return; }
+    var rec = normalizeDayRecord_(obj[k]);
+    if (isBlankDayRecord_(rec)) { return; }
+    out[key] = rec;
+  });
+  return out;
+}
+
+/** 두 map 합치기 — over 가 이긴다 */
+function mergeDayStatusMap_(base, over) {
+  var out = normalizeDayStatusMap_(base);
+  var add = normalizeDayStatusMap_(over);
+  Object.keys(add).forEach(function (k) { out[k] = add[k]; });
+  return out;
+}
+
+/** '2026-12-15' → '2026-12' */
+function dayStatusMonthOf_(date) {
+  var p = dayInfoParts_(date);
+  return p ? (p.y + '-' + p2_(p.m)) : '';
+}
+
+function dayStatKeyFor_(month) {
+  var mm = parseMonth_(month);
+  return mm ? (DAYSTAT_PREFIX_ + mm) : '';
+}
+
+/** 그 달의 근태 구분 map (없거나 깨져 있으면 {}) */
+function readDayStatusesOfMonth_(month) {
+  var key = dayStatKeyFor_(month);
+  if (!key) { return {}; }
+  try {
+    var raw = PropertiesService.getScriptProperties().getProperty(key);
+    if (!raw) { return {}; }
+    return normalizeDayStatusMap_(JSON.parse(raw));
+  } catch (e) { return {}; }
+}
+
+/** 마감 기간(두 달에 걸칠 수 있다)의 근태 구분 map */
+function readDayStatusesForPeriod_(startDate, endDate) {
+  var out = {};
+  var sp = dayInfoParts_(startDate), ep = dayInfoParts_(endDate);
+  if (!sp || !ep) { return out; }
+  var y = sp.y, mo = sp.m;
+  for (var i = 0; i < 4; i++) {
+    var mm = (mo < 10 ? '0' : '') + mo;
+    var part = readDayStatusesOfMonth_(y + '-' + mm);
+    Object.keys(part).forEach(function (k) {
+      var d = k.slice(k.indexOf('|') + 1);
+      if (d >= startDate && d <= endDate) { out[k] = part[k]; }
+    });
+    if (y === ep.y && mo === ep.m) { break; }
+    mo++;
+    if (mo > 12) { mo = 1; y++; }
+  }
+  return out;
+}
+
+function dayStatIndex_(sp) {
+  try {
+    var list = JSON.parse(String(sp.getProperty(DAYSTAT_INDEX_) || '[]')) || [];
+    return list.filter(function (k) { return typeof k === 'string'; });
+  } catch (e) { return []; }
+}
+
+/**
+ * 하루 근태 구분을 저장한다 (그 달 map 에 merge). 빈 기록이면 키를 지운다.
+ * 반환: { ok, key, month, record } / 실패면 { ok:false, code, message }
+ */
+function writeDayStatus_(empId, date, rec) {
+  var key = dayStatusKey_(empId, date);
+  if (!key) { return { ok: false, code: 'BAD_DATE' }; }
+  var month = dayStatusMonthOf_(date);
+  var statKey = dayStatKeyFor_(month);
+  if (!statKey) { return { ok: false, code: 'BAD_DATE' }; }
+  var record = normalizeDayRecord_(rec);
+  try {
+    var sp = PropertiesService.getScriptProperties();
+    var map = readDayStatusesOfMonth_(month);
+    if (isBlankDayRecord_(record)) { delete map[key]; } else { map[key] = record; }
+    sp.setProperty(statKey, JSON.stringify(map));
+    var idx = dayStatIndex_(sp);
+    if (idx.indexOf(statKey) < 0) { idx.push(statKey); }
+    sp.setProperty(DAYSTAT_INDEX_, JSON.stringify(idx));
+  } catch (e) { return { ok: false, code: 'SAVE_FAILED', message: String(e) }; }
+  return { ok: true, key: key, month: month, record: record };
+}
+
+/**
+ * action=dayStatus : 그 달(마감 기간)의 근태 구분 map (관리자 키 · 읽기)
+ *   ?action=dayStatus&key=ADMIN_KEY&month=2026-12[&closingDay=20][&empId=E001]
+ */
+function dayStatusApi_(p) {
+  var need = adminKey_();
+  if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
+  if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
+  var month = parseMonth_((p && p.month) || formatJst_(new Date()).slice(0, 7));
+  if (!month) { return fail_('BAD_MONTH', '연월은 2026-12 형식으로 넣어 주세요.'); }
+  var cd = normalizeClosingDay_((p && p.closingDay) != null ? p.closingDay : CFG.DEFAULT_CLOSING_DAY);
+  var per = closingPeriod_(month, cd);
+  var map = per ? readDayStatusesForPeriod_(per.startDate, per.endDate) : readDayStatusesOfMonth_(month);
+  var empId = String((p && p.empId) || '').trim();
+  if (empId) {
+    var only = {};
+    Object.keys(map).forEach(function (k) { if (k.indexOf(empId + '|') === 0) { only[k] = map[k]; } });
+    map = only;
+  }
+  return {
+    ok: true, code: 'OK', version: CFG.VERSION,
+    month: month, closingDay: cd, dayStatuses: map, count: Object.keys(map).length
+  };
+}
+
+/**
+ * action=setDayStatus : 하루 근태 구분 저장 (관리자 키 · POST)
+ *   body { action:'setDayStatus', key, empId:'E001', date:'2026-12-15',
+ *          status:'年休'|'半休'|'欠勤'|'特休'|'特無'|'出勤'|'', lateEarlyMin, outingMin, memo }
+ *   status '' + 분·메모 없음 = 그 날 기록 지우기('기록대로').
+ */
+function setDayStatusApi_(p) {
+  var need = adminKey_();
+  if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
+  if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
+  var empId = String((p && (p.empId || p.id)) || '').trim();
+  var date = String((p && p.date) || '').trim().slice(0, 10);
+  if (!empId) { return fail_('BAD_EMP', '사번을 확인하세요.'); }
+  if (!dayInfoParts_(date)) { return fail_('BAD_DATE', '날짜는 2026-12-15 형식으로 넣어 주세요.'); }
+  var rawStatus = String((p && p.status) == null ? '' : p.status).trim();
+  var status = normalizeDayStatus_(rawStatus);
+  if (rawStatus && !status) { return fail_('BAD_STATUS', '근태 구분은 出勤·年休·半休·欠勤·特休·特無 중 하나입니다.'); }
+  var w = writeDayStatus_(empId, date, {
+    status: status,
+    lateEarlyMin: p && p.lateEarlyMin,
+    outingMin: p && p.outingMin,
+    memo: p && p.memo
+  });
+  if (!w.ok) { return fail_(w.code || 'SAVE_FAILED', '근태 구분을 저장하지 못했습니다.'); }
+  return {
+    ok: true, code: 'OK', version: CFG.VERSION,
+    empId: empId, date: date, dayStatus: w.record, cleared: isBlankDayRecord_(w.record),
+    message: '근태 구분을 저장했습니다 — ' + date + ' ' + (w.record.status || '기록대로')
+  };
+}
+
 function undoPunchApi_(p) {
   var token = parseQrPayload_((p && (p.qr || p.token)) || '');
   if (!token) { return fail_('BAD_QR', 'QR을 읽을 수 없습니다.'); }
@@ -2315,7 +2555,10 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
-  t('설정: 버전 1.7.0', CFG.VERSION === '1.7.0');
+  t('설정: 버전 1.8.0', CFG.VERSION === '1.8.0');
+  t('설정: 1일 소정근로 480분', CFG.WORK_MINUTES_PER_DAY === 480);
+  t('설정: 휴게 자동 차감 없음(기본)', CFG.BREAK_MODE === 'none');
+  t('설정: 월 60시간 초과 기준(3600분)', CFG.MONTH60_LIMIT_MIN === 3600);
   t('설정: 직전 타각 취소 창 60초', CFG.UNDO_WINDOW_SEC === 60);
   t('설정: 심야 22:00~05:00', CFG.NIGHT_START_HOUR === 22 && CFG.NIGHT_END_HOUR === 5);
   t('설정: 마감일 기본 말일(0)', CFG.DEFAULT_CLOSING_DAY === 0);
@@ -2677,6 +2920,27 @@ function selfTest() {
   brokenCtx.appendLog_ = function () { throw new Error('sheet down'); };
   var r9 = handlePunch_({ qr: 'PKL:' + TOK }, brokenCtx);
   t('시트 저장 실패 처리', r9.ok === false && r9.code === 'SAVE_FAILED');
+
+  // --- v1.8: 일별 근태 구분 (年休·半休·欠勤·特休·特無) ---
+  t('v1.8 근태: 구분 7가지', DAY_STATUSES_.length === 7 && DAY_STATUSES_[1] === '出勤' && DAY_STATUSES_[6] === '特無');
+  t('v1.8 근태: 한글 별칭', normalizeDayStatus_('연차') === '年休' && normalizeDayStatus_('반차') === '半休' &&
+    normalizeDayStatus_('결근') === '欠勤' && normalizeDayStatus_('특무') === '特無');
+  t('v1.8 근태: 모르는 값은 기록대로', normalizeDayStatus_('') === '' && normalizeDayStatus_('휴가') === '');
+  t('v1.8 근태: 키 형식', dayStatusKey_('E001', '2026-12-15') === 'E001|2026-12-15' &&
+    dayStatusKey_('', '2026-12-15') === '' && dayStatusKey_('E001', '2026-02-30') === '');
+  var recDs = normalizeDayRecord_({ status: '半休', lateEarlyMin: '30', outingMin: -5, memo: ' 오전 반차 ' });
+  t('v1.8 근태: 레코드 정리', recDs.status === '半休' && recDs.lateEarlyMin === 30 && recDs.outingMin === 0 &&
+    recDs.memo === '오전 반차', JSON.stringify(recDs));
+  t('v1.8 근태: 분 상한 1440', normalizeDayRecord_({ lateEarlyMin: 9999 }).lateEarlyMin === 1440);
+  var dsMap = normalizeDayStatusMap_({ 'E001|2026-12-15': { status: '年休' }, 'E001|2026-12-16': { status: '' }, 'bad': { status: '年休' } });
+  t('v1.8 근태: map 정리(빈 값·엉뚱한 키 버림)', Object.keys(dsMap).length === 1 && !!dsMap['E001|2026-12-15']);
+  t('v1.8 근태: map 병합(뒤가 이긴다)', mergeDayStatusMap_(dsMap, { 'E001|2026-12-15': { status: '欠勤' } })['E001|2026-12-15'].status === '欠勤');
+  t('v1.8 근태: 유급 일수', DAY_STATUS_PAID_DAYS_['年休'] === 1 && DAY_STATUS_PAID_DAYS_['半休'] === 0.5 &&
+    DAY_STATUS_PAID_DAYS_['特休'] === 1 && DAY_STATUS_PAID_DAYS_['特無'] === undefined);
+  t('v1.8 근태: 저장·조회 함수 연결', typeof readDayStatusesOfMonth_ === 'function' && typeof readDayStatusesForPeriod_ === 'function' &&
+    typeof writeDayStatus_ === 'function' && typeof setDayStatusApi_ === 'function' && typeof dayStatusApi_ === 'function');
+  t('v1.8 근태: 빈 기록 판별', isBlankDayRecord_(normalizeDayRecord_({})) === true &&
+    isBlankDayRecord_(normalizeDayRecord_({ status: '欠勤' })) === false);
 
   Logger.log(lines.join('\n'));
   return lines.join('\n');

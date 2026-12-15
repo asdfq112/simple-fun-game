@@ -5,10 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QR 출퇴근 — 관리자 (직원 등록 · QR 발급 · 인쇄)</title>
 <!--
-  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.7.0
+  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.8.0
   · 이 페이지는 회사 PC에서만 열고, 직원에게 배포하지 않는다.
   · 명부와 토큰은 이 브라우저의 localStorage에만 저장된다. (서버로 보내지 않음)
   · 라이브러리: lib/qrcode-generator.js (QR 생성, 오프라인), lib/qr-tc-core.js (공통 로직)
+  · v1.8.0: 회사 근태 요약표(勤怠集計表) · 일별 근태 구분 · 급여명세서(給与明細書).
+      1) '일별 근태 구분' 카드 — 날짜별로 出勤/年休(有給)/半休/欠勤/特休/特無 와 遅早·外出(분) 메모.
+         서버 action=setDayStatus (스크립트 속성 dayst:<YYYY-MM>) — 시트 탭을 늘리지 않는다.
+      2) 月次出勤簿 상단에 사진과 같은 '勤怠集計表' 5×5 요약 박스 + 勤怠 열(그날 구분).
+         1일 소정 8시간(480분)·휴게 자동 차감 없음(설정에서 6h→45분/8h→60분)·월 60H 초과 기준.
+      3) 급여명세서 탭 — 지급·공제·근태·기사 4단 표, 법외 잔업(1.25)·60H초과(1.5)·심야(0.25)·휴일(1.35) 자동 계산,
+         공제는 직접 입력, 차인지급액까지. A4 PDF/인쇄·CSV.
   · v1.7.0: 급여 마감일(締め日) · 심야(深夜) 시간 · 월 마감 잠금(締め処理).
       1) 설정·월별 마감표에 마감일 선택(말일/10/15/20/25) — 기간이 두 달에 걸칠 수 있다.
          인쇄 헤더와 CSV에 対象期間·締め日을 적는다.
@@ -106,6 +113,39 @@
     padding:0 1mm;margin-right:1mm;font-size:7pt;font-weight:700;line-height:1.4}
   .doc .mt td.noprint{padding:0;text-align:center}
   .doc .mt .fix{font-size:6.6pt;padding:0 1mm;border-radius:1mm;border:1px solid #aaa;background:#f4f4f4;color:#333;cursor:pointer;line-height:1.5}
+  /* v1.8: 월간 근태 집계 요약 박스 (勤怠集計表) */
+  .doc .st{width:100%;border-collapse:collapse;font-size:8pt;table-layout:fixed;margin:0 0 2.5mm}
+  .doc .st th,.doc .st td{border:1px solid #333;padding:.6mm 1.2mm;height:5mm}
+  .doc .st th{background:#eef1f6;font-weight:600;font-size:7.2pt;text-align:center;white-space:nowrap}
+  .doc .st td{text-align:right;font-size:8pt;font-family:ui-monospace,Menlo,Consolas,monospace}
+  .doc .mt td.stt{font-size:7pt;font-weight:700}
+  /* v1.8: 급여명세서(給与明細書) A4 */
+  #pay-root{display:flex;flex-direction:column;gap:18px;align-items:center}
+  .pdoc{background:#fff;color:#000;width:210mm;min-height:297mm;padding:12mm 13mm;box-shadow:0 4px 18px rgba(0,0,0,.4);
+    display:flex;flex-direction:column;font-family:"Noto Sans JP","Yu Gothic","Hiragino Kaku Gothic ProN","Meiryo",sans-serif;font-size:9pt;line-height:1.4}
+  .pdoc .p-org{font-size:10.5pt;font-weight:700;text-align:center;margin:0 0 2mm;letter-spacing:.04em}
+  .pdoc .p-t{font-size:16pt;text-align:center;margin:0 0 5mm;letter-spacing:.14em;font-weight:700}
+  .pdoc .p-head{display:flex;gap:4mm;margin-bottom:4mm;font-size:8.5pt}
+  .pdoc .p-head .cell{flex:1;border:1px solid #333;padding:1.4mm 2mm;min-height:8mm}
+  .pdoc .p-head .cell .k{font-size:7.2pt;color:#555;display:block}
+  .pdoc .p-date{text-align:right;font-size:8pt;margin-bottom:3mm}
+  .pdoc .p-net{display:flex;align-items:baseline;gap:3mm;border-bottom:1.2px solid #333;padding-bottom:2.5mm;margin-bottom:4mm}
+  .pdoc .p-net .k{font-size:10pt;font-weight:700}
+  .pdoc .p-net .v{margin-left:auto;font-size:15pt;font-weight:700;letter-spacing:.02em}
+  .pdoc table{width:100%;border-collapse:collapse;margin-bottom:4mm;table-layout:fixed}
+  .pdoc th,.pdoc td{border:1px solid #333;padding:1.4mm 1.5mm;text-align:center;height:8.5mm;font-size:8.4pt}
+  .pdoc th{background:#eef1f6;font-weight:600;font-size:7.8pt;line-height:1.2}
+  .pdoc td.num{text-align:right;font-family:ui-monospace,Menlo,Consolas,monospace}
+  .pdoc td.sum{background:#f6f6f6;font-weight:700;text-align:right;font-family:ui-monospace,Menlo,Consolas,monospace}
+  .pdoc th.vt{width:12mm;background:#e3e8f0;font-weight:700;font-size:9pt;writing-mode:vertical-rl;text-orientation:upright;letter-spacing:.2em}
+  .pdoc th.sp{width:20mm;background:#f3f5f9;font-size:7.4pt}
+  .pdoc .p-note{font-size:7.2pt;color:#444;margin:auto 0 0;line-height:1.5}
+  .pdoc .p-sign{display:flex;gap:6mm;margin-top:4mm}
+  .pdoc .p-sign .box{flex:1;border:1px solid #333;height:16mm;font-size:7.6pt;padding:1.4mm}
+  /* 일별 근태 구분 입력 (화면 전용) */
+  #ds-body select,#ds-body input{padding:5px 6px;font-size:12.5px;border-radius:6px}
+  #ds-body td{padding:4px 6px}
+  #ds-body tr.hol td{background:#1b2436}
   /* 보정 창 */
   #fix-bg{position:fixed;inset:0;background:rgba(5,8,14,.72);display:flex;align-items:center;justify-content:center;z-index:80}
   #fix-bg.hidden{display:none}
@@ -134,6 +174,12 @@
     .page:last-child{page-break-after:auto}
     /* 월별 마감표 인쇄 — 화면의 흰 종이를 그대로 A4 한 장씩 */
     body.pm-monthly #print-root,body.pm-monthly #print-opts{display:none !important}
+    body.pm-monthly #pay-root{display:none !important}
+    body.pm-pay #print-root,body.pm-pay #print-opts,body.pm-pay #monthly-root{display:none !important}
+    body.pm-pay #pay-root{gap:0}
+    body.pm-pay .pdoc{box-shadow:none;width:auto;min-height:274mm;padding:10mm 12mm;margin:0;
+      page-break-after:always;break-after:page}
+    body.pm-pay .pdoc:last-child{page-break-after:auto;break-after:auto}
     body.pm-monthly #monthly-root{gap:0}
     body.pm-monthly .doc{box-shadow:none;width:auto;min-height:274mm;padding:8mm 9mm;margin:0;
       page-break-after:always;break-after:page}
@@ -147,7 +193,7 @@
 <header>
   <h1>QR 출퇴근 — 관리자</h1>
   <span class="muted" id="hdr-sub"></span>
-  <span class="muted" style="font-size:12px;opacity:.75" id="ver-chip">v1.7.0 · 打刻はQRのみ</span>
+  <span class="muted" style="font-size:12px;opacity:.75" id="ver-chip">v1.8.0 · 打刻はQRのみ</span>
   <span class="sp"></span>
   <button class="btn primary" id="btn-print">인쇄 / PDF 저장</button>
 </header>
@@ -156,6 +202,7 @@
   <button data-tab="roster" class="on">직원 명부 · QR</button>
   <button data-tab="today">오늘 현황</button>
   <button data-tab="monthly">월별 마감표</button>
+  <button data-tab="pay">급여명세서</button>
   <button data-tab="csv">CSV · 시트</button>
   <button data-tab="set">설정</button>
 </nav>
@@ -272,7 +319,105 @@
         브라우저 인쇄 대화상자에서 「PDF로 저장」을 고르면 파일로도 남습니다(여백 없음·배율 100%).
       </p>
     </div>
+    <div class="card noprint" id="daystat-ctrl">
+      <h2>일별 근태 구분 <span class="muted">年休(有給) · 半休 · 欠勤 · 特休 · 特無 · 遅早/外出(분)</span></h2>
+      <div class="row" style="margin-bottom:8px">
+        <label class="row muted" style="gap:6px">직원 <select id="ds-emp" style="width:200px"></select></label>
+        <button class="btn small" id="btn-ds-reload">다시 불러오기</button>
+        <span class="muted" id="ds-msg"></span>
+      </div>
+      <div style="overflow:auto;max-height:430px">
+        <table>
+          <thead><tr><th>日付</th><th>曜</th><th>区分</th><th style="width:120px">근태 구분</th><th style="width:80px">遅早(分)</th><th style="width:80px">外出(分)</th><th>메모</th></tr></thead>
+          <tbody id="ds-body"></tbody>
+        </table>
+      </div>
+      <p class="note" style="margin-top:10px">
+        바꾸면 <b>바로 저장</b>됩니다(이 브라우저 + 서버 스크립트 속성 <code>dayst:연월</code>). 시트 탭은 늘리지 않아 <b>setup() 재실행 불필요</b>.
+        <b>年休·半休·特休</b>는 유급으로 계산되고(<b>半休</b>=0.5일), <b>欠勤·特無</b>는 출근율에서 빠집니다.
+        <b>遅早·外出</b>은 관리자가 적은 분을 그대로 합산합니다(시각에서 자동 계산하지 않음).
+        요약표의 <b>年休残数</b>는 <b>급여명세서 탭의 '연차 부여일수'</b>에서 뻗니다 — 먼저 넣어 주세요.
+      </p>
+    </div>
     <div id="monthly-root"></div>
+  </section>
+
+  <!-- ================= 급여명세서 (v1.8) ================= -->
+  <section id="tab-pay">
+    <div class="card noprint" id="pay-ctrl">
+      <h2>급여명세서 <span class="muted">給与明細書 · A4 PDF/인쇄</span></h2>
+      <div class="row" style="margin-bottom:10px">
+        <label class="row muted" style="gap:6px">대상 연월 <input type="month" id="p-month" style="width:170px"></label>
+        <label class="row muted" style="gap:6px">마감일 <select id="p-closing" style="width:150px">
+          <option value="0">말일 (末日)</option>
+          <option value="10">10일 마감</option>
+          <option value="15">15일 마감</option>
+          <option value="20">20일 마감</option>
+          <option value="25">25일 마감</option>
+        </select></label>
+        <label class="row muted" style="gap:6px">직원 <select id="p-emp" style="width:200px"></select></label>
+        <label class="row muted" style="gap:6px">支払日 <input type="date" id="p-paydate" style="width:150px"></label>
+        <button class="btn primary" id="btn-pay-load">불러오기 / 계산</button>
+        <button class="btn" id="btn-pay-print">인쇄 / PDF 저장</button>
+        <button class="btn" id="btn-pay-csv">CSV 내려받기</button>
+        <span class="muted" id="pay-msg"></span>
+      </div>
+      <div class="row" id="pay-summary"></div>
+    </div>
+
+    <div class="card noprint" id="pay-set-card">
+      <h2>급여 기초 설정 <span class="muted" id="pay-who">직원을 고르세요</span></h2>
+      <div class="grid">
+        <label class="f">기본급 (월급 · 엔) <input type="text" id="p-base" inputmode="numeric" placeholder="220000"></label>
+        <label class="f">시급 (비우면 기본급에서 계산) <input type="text" id="p-wage" inputmode="numeric" placeholder="자동"></label>
+        <label class="f">월 소정근로시간 (시간) <input type="text" id="p-mhours" inputmode="numeric" placeholder="160"></label>
+        <label class="f">비과세 통근수당 <input type="text" id="p-commnon" inputmode="numeric" placeholder="0"></label>
+        <label class="f">과세 통근수당 <input type="text" id="p-commtax" inputmode="numeric" placeholder="0"></label>
+        <label class="f">연차 부여일수 <input type="text" id="p-algrant" inputmode="decimal" placeholder="20"></label>
+        <label class="f">部署コード <input type="text" id="p-dept" placeholder="01020101"></label>
+      </div>
+      <h3 style="font-size:13px;margin:14px 0 6px" class="muted">가산율 (회사 규정에 맞게)</h3>
+      <div class="grid">
+        <label class="f">법외 잔업 <input type="text" id="p-r-ot" inputmode="decimal" value="1.25"></label>
+        <label class="f">월60H 초과 <input type="text" id="p-r-60" inputmode="decimal" value="1.5"></label>
+        <label class="f">심야 <input type="text" id="p-r-night" inputmode="decimal" value="0.25"></label>
+        <label class="f">휴일근무 <input type="text" id="p-r-hol" inputmode="decimal" value="1.35"></label>
+      </div>
+      <h3 style="font-size:13px;margin:14px 0 6px" class="muted">기타 수당 (직접 입력 · 비우면 0)</h3>
+      <div class="grid">
+        <label class="f">수당 이름 1 <input type="text" id="p-oth1l" placeholder="皆勤手当"></label>
+        <label class="f">금액 1 <input type="text" id="p-oth1a" inputmode="numeric" placeholder="0"></label>
+        <label class="f">수당 이름 2 <input type="text" id="p-oth2l" placeholder=""></label>
+        <label class="f">금액 2 <input type="text" id="p-oth2a" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <h3 style="font-size:13px;margin:14px 0 6px" class="muted">공제액 (요율 자동 추측 없음 — 명세서 금액 그대로)</h3>
+      <div class="grid">
+        <label class="f">건강보험 <input type="text" id="p-d-health" inputmode="numeric" placeholder="0"></label>
+        <label class="f">어린이·육아지원 <input type="text" id="p-d-child" inputmode="numeric" placeholder="0"></label>
+        <label class="f">후생연금 <input type="text" id="p-d-pension" inputmode="numeric" placeholder="0"></label>
+        <label class="f">고용보험 <input type="text" id="p-d-emp" inputmode="numeric" placeholder="0"></label>
+        <label class="f">소득세 <input type="text" id="p-d-tax" inputmode="numeric" placeholder="0"></label>
+        <label class="f">연말정산액 (마이너스 가능) <input type="text" id="p-d-year" placeholder="0"></label>
+      </div>
+      <h3 style="font-size:13px;margin:14px 0 6px" class="muted">누계 (선택 — 明細 하단 '기사' 칸)</h3>
+      <div class="grid">
+        <label class="f">과세지급액 내역 <input type="text" id="p-c-taxable" inputmode="numeric" placeholder="0"></label>
+        <label class="f">사회보험료 내역 <input type="text" id="p-c-social" inputmode="numeric" placeholder="0"></label>
+        <label class="f">원천소득세 내역 <input type="text" id="p-c-tax" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn primary" id="btn-pay-save">설정 저장</button>
+        <button class="btn" id="btn-pay-recalc">저장하고 다시 계산</button>
+        <span class="muted" id="pay-set-msg"></span>
+      </div>
+      <p class="note" style="margin-top:10px">
+        월급제는 시급을 비우면 <b>기본급 ÷ 월 소정근로시간</b>으로 계산합니다(기본 160시간).
+        <b>법외 잔업수당 = 시급 × 1.25 × 소정외시간</b>, <b>월60H초과 = 시급 × 1.5</b>, <b>심야 = 시급 × 0.25 × 심야시간</b>,
+        <b>휴일근무 = 시급 × 1.35 × 휴일시간</b>. 유급휴가수당은 월급제면 기본급에 포함으로 0(시급제만 시급×유급시간).
+        건강보험·연금·소득세는 <b>법령·부양가족·시행연도마다 달라 자동 계산하지 않습니다</b> — 실제 명세서 금액을 넣으세요.
+      </p>
+    </div>
+    <div id="pay-root"></div>
   </section>
 
   <!-- ================= CSV ================= -->
@@ -369,6 +514,27 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       </p>
     </div>
     <div class="card">
+      <h2>근태 계산 기준 <span class="muted">근태 요약표·급여명세서에 쓰임</span></h2>
+      <div class="grid">
+        <label class="f">1일 소정근로 (분) <input type="text" id="s-dayminutes" inputmode="numeric" value="480"></label>
+        <label class="f">휴게 자동 차감 <select id="s-break">
+          <option value="none">차감 없음 (0분 — 기본)</option>
+          <option value="b45">6시간 초과 → 45분</option>
+          <option value="b60">8시간 초과 → 60분</option>
+        </select></label>
+        <label class="f">월 60시간 초과 기준 (분) <input type="text" id="s-limit60" inputmode="numeric" value="3600"></label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn primary" id="btn-save-att">저장</button>
+        <span class="muted" id="att-msg"></span>
+      </div>
+      <p class="note">
+        지윤 님 2026-11 明細 기준: <b>1일 8시간(480분)</b> · <b>유급휴가 1일 = 8시간</b> · <b>1일 8시간 초과 = 소정외(법외)</b>.
+        휴게시간 자동 차감은 보류 중이라 기본이 <b>0분</b>입니다(회사 규정이 휴게를 빼는 방식이면 골라 주세요).
+        이 값은 <b>이 브라우저에만</b> 저장되고, 마감표 요약과 급여명세서 계산에 바로 쓰입니다.
+      </p>
+    </div>
+    <div class="card">
       <h2>서버 연결</h2>
       <label class="f">Apps Script 웹앱 URL (/exec)
         <input type="url" id="s-url" placeholder="https://script.google.com/macros/s/.../exec">
@@ -452,13 +618,15 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <div id="print-root"></div>
 </main>
 
-<script src="lib/qr-tc-core.js?v=1.7.0"></script>
+<script src="lib/qr-tc-core.js?v=1.8.0"></script>
 <script src="lib/qrcode-generator.js"></script>
 <script>
 (function () {
   'use strict';
-  var APP_VERSION = '1.7.0';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
-  var LSK = { roster: 'qrtc.roster', url: 'qrtc.url', key: 'qrtc.key', company: 'qrtc.company', location: 'qrtc.location', closingDay: 'qrtc.closingDay' };
+  var APP_VERSION = '1.8.0';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
+  var LSK = { roster: 'qrtc.roster', url: 'qrtc.url', key: 'qrtc.key', company: 'qrtc.company', location: 'qrtc.location', closingDay: 'qrtc.closingDay',
+    dayMinutes: 'qrtc.dayMinutes', breakMode: 'qrtc.breakMode', limit60: 'qrtc.month60Limit', dayStatus: 'qrtc.dayStatus',
+    payPrefix: 'qrtc.pay.', deptCode: 'qrtc.deptCode' };
   var roster = [];
   var editingId = null;
   var showPin = false;
@@ -466,6 +634,10 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   var closingDay = 0;                        // v1.7: 급여 마감일 — 0=말일, 10/15/20/25
   var todayData = null;
   var fixCtx = null;                         // v1.6: 보정 창에서 고치는 중인 대상
+  var att = { dayMinutes: 480, breakMode: 'none', limit60: 3600 };   // v1.8: 근태 계산 기준
+  var localStatuses = {};                    // v1.8: 일별 근태 구분 (이 브라우저 값)
+  var payData = null;                        // v1.8: 급여명세서 계산 결과
+  var payMonthly = null;                     // v1.8: 급여 탭에서 받은 monthly 응답
 
   var $ = function (id) { return document.getElementById(id); };
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]; }); }
@@ -484,6 +656,53 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     if ($('s-location')) { $('s-location').value = org.location; }
     closingDay = QRTC.normalizeClosingDay(localStorage.getItem(LSK.closingDay));
     renderClosingSelects();
+    loadAttSettings();
+    loadLocalStatuses();
+  }
+
+  /* ---------------- v1.8: 근태 계산 기준 ---------------- */
+  function loadAttSettings() {
+    att.dayMinutes = QRTC.normalizeDayMinutes(localStorage.getItem(LSK.dayMinutes));
+    att.breakMode = QRTC.normalizeBreakMode(localStorage.getItem(LSK.breakMode));
+    var rawL = localStorage.getItem(LSK.limit60);
+    var l = Number(rawL);
+    att.limit60 = (rawL != null && rawL !== '' && isFinite(l) && l >= 0) ? Math.round(l) : 3600;
+    if ($('s-dayminutes')) { $('s-dayminutes').value = String(att.dayMinutes); }
+    if ($('s-break')) { $('s-break').value = att.breakMode; }
+    if ($('s-limit60')) { $('s-limit60').value = String(att.limit60); }
+  }
+
+  function saveAttSettings() {
+    att.dayMinutes = QRTC.normalizeDayMinutes($('s-dayminutes').value);
+    att.breakMode = QRTC.normalizeBreakMode($('s-break').value);
+    var l = Number(String($('s-limit60').value || '').replace(/[^\d.-]/g, ''));
+    att.limit60 = (isFinite(l) && l >= 0) ? Math.round(l) : 3600;
+    try {
+      localStorage.setItem(LSK.dayMinutes, String(att.dayMinutes));
+      localStorage.setItem(LSK.breakMode, att.breakMode);
+      localStorage.setItem(LSK.limit60, String(att.limit60));
+    } catch (e) {}
+    loadAttSettings();
+    msg('att-msg', '저장했습니다 — 1일 ' + att.dayMinutes + '분 · 휴게 ' + (QRTC.BREAK_LABEL[att.breakMode] || '') +
+      ' · 월 ' + (att.limit60 / 60) + '시간 초과 기준', 'ok');
+    if (monthlyData) { renderMonthly(monthlyData); }
+    if (payData) { recalcPay(); }
+  }
+
+  /* ---------------- v1.8: 일별 근태 구분 저장소 ---------------- */
+  function loadLocalStatuses() {
+    try { localStatuses = QRTC.normalizeDayStatusMap(JSON.parse(localStorage.getItem(LSK.dayStatus) || '{}')); }
+    catch (e) { localStatuses = {}; }
+  }
+  function persistLocalStatuses() {
+    try { localStorage.setItem(LSK.dayStatus, JSON.stringify(localStatuses)); } catch (e) {}
+  }
+  /** 서버가 준 값 + 이 브라우저 값 (서버가 이긴다 — 저장은 서버가 최종) */
+  function statusMapFor(serverMap) {
+    return QRTC.mergeDayStatuses(localStatuses, serverMap || {});
+  }
+  function annualLeaveGrantedOf(empId) {
+    return QRTC.normalizePaySettings(paySettingsOf(empId)).annualLeaveGranted;
   }
 
   /** v1.7: 마감일 — 설정 탭과 월별 마감표 탭의 select 를 같은 값으로 맞춘다 */
@@ -986,6 +1205,16 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       });
       sel.value = cur;
     }
+    renderMonthlyDocs(j);
+    renderDayStatusEditor();
+    if (payData && payData.month === (j && j.month)) { /* 급여 탭은 따로 계산한다 */ }
+  }
+
+  /** 마감표 문서만 다시 그린다 — 근태 구분을 저장할 때 편집 표(스크롤·포커스)를 건드리지 않는다 */
+  function renderMonthlyDocs(j) {
+    var root = $('monthly-root');
+    root.innerHTML = '';
+    var all = (j && j.employees) || [];
     if (!all.length) {
       root.innerHTML = '<p class="muted">이 달에 기록이 있는 직원이 없습니다. (연월·직원 선택을 확인하세요)</p>';
       return;
@@ -999,13 +1228,145 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     list.forEach(function (emp) { root.appendChild(buildMonthlyDoc(j.month, emp)); });
   }
 
-  /** 한 사람분 月次出勤簿 (A4) — v1.6: 회사명·거점·이상 배지·[보정] / v1.7: 마감 기간·深夜 */
+  /* ---------------- v1.8: 일별 근태 구분 입력 ---------------- */
+  var dsEmpId = '';
+
+  /** 직원 select 채우기 (명부 + 서버에만 있는 사번) */
+  function fillEmpSelect(sel, list, keep) {
+    if (!sel) { return; }
+    var cur = String(keep == null ? sel.value : keep || '');
+    var seen = {}, opts = ['<option value="">직원 선택</option>'];
+    var add = function (e) {
+      var id = String((e && e.id) || '').trim();
+      if (!id || seen[id]) { return; }
+      seen[id] = true;
+      opts.push('<option value="' + esc(id) + '">' + esc((e && e.name) || id) + ' (' + esc(id) + ')</option>');
+    };
+    (list || []).forEach(add);
+    sel.innerHTML = opts.join('');
+    sel.value = seen[cur] ? cur : '';
+  }
+
+  function renderDayStatusEditor() {
+    var sel = $('ds-emp');
+    var body = $('ds-body');
+    if (!sel || !body) { return; }
+    var all = (monthlyData && monthlyData.employees) || [];
+    fillEmpSelect(sel, roster.concat(all.map(function (e) { return { id: e.id, name: e.name }; })), dsEmpId || sel.value);
+    if (!sel.value && all.length) { sel.value = all[0].id; }
+    dsEmpId = String(sel.value || '');
+    if (!monthlyData) {
+      body.innerHTML = '<tr><td colspan="7" class="muted">먼저 [불러오기]로 마감표를 만드세요.</td></tr>';
+      return;
+    }
+    if (!dsEmpId) {
+      body.innerHTML = '<tr><td colspan="7" class="muted">직원을 고르세요.</td></tr>';
+      return;
+    }
+    var cd = QRTC.normalizeClosingDay(monthlyData.closingDay != null ? monthlyData.closingDay : currentClosingDay());
+    var per = QRTC.closingPeriod(monthlyData.month, cd);
+    if (!per) { body.innerHTML = '<tr><td colspan="7" class="muted">연월을 확인하세요.</td></tr>'; return; }
+    var statuses = statusMapFor(monthlyData && monthlyData.dayStatuses);
+    var opts = QRTC.DAY_STATUSES.map(function (st) {
+      return '<option value="' + esc(st) + '">' + esc(st || '기록대로') + '</option>';
+    }).join('');
+    var html = per.days.map(function (date) {
+      var d = QRTC.dayInfo(date);
+      if (!d) { return ''; }
+      var rec = QRTC.dayStatusOf(statuses, dsEmpId, date);
+      var cls = d.type === 'holiday' ? 'hol' : (d.type === 'sun' ? 'sun' : (d.type === 'sat' ? 'sat' : ''));
+      return '<tr class="' + cls + '" data-date="' + esc(date) + '">' +
+        '<td class="mono">' + esc(date.slice(5)) + '</td>' +
+        '<td>' + esc(d.weekdayJa) + '</td>' +
+        '<td>' + esc(d.label) + '</td>' +
+        '<td><select data-f="status">' + opts + '</select></td>' +
+        '<td><input type="text" inputmode="numeric" data-f="late" value="' + (rec.lateEarlyMin ? rec.lateEarlyMin : '') + '"></td>' +
+        '<td><input type="text" inputmode="numeric" data-f="outing" value="' + (rec.outingMin ? rec.outingMin : '') + '"></td>' +
+        '<td><input type="text" data-f="memo" value="' + esc(rec.memo) + '" maxlength="60"></td>' +
+        '</tr>';
+    }).join('');
+    body.innerHTML = html || '<tr><td colspan="7" class="muted">기간을 확인하세요.</td></tr>';
+    // 현재 값 반영
+    Array.prototype.forEach.call(body.querySelectorAll('select[data-f="status"]'), function (s2) {
+      var date = s2.closest('tr').getAttribute('data-date');
+      s2.value = QRTC.dayStatusOf(statuses, dsEmpId, date).status;
+    });
+  }
+
+  /** 그 날 한 줄의 입력값 → 저장 (서버 + 이 브라우저) */
+  function saveDayStatusRow(tr) {
+    if (!tr || !dsEmpId) { return; }
+    var date = tr.getAttribute('data-date');
+    var pick = function (f) { var n = tr.querySelector('[data-f="' + f + '"]'); return n ? n.value : ''; };
+    var rec = QRTC.normalizeDayRecord({ status: pick('status'), lateEarlyMin: pick('late'), outingMin: pick('outing'), memo: pick('memo') });
+    var key = QRTC.dayKey(dsEmpId, date);
+    if (!key) { return; }
+    if (QRTC.isBlankDayRecord(rec)) { delete localStatuses[key]; } else { localStatuses[key] = rec; }
+    persistLocalStatuses();
+    if (monthlyData) {
+      monthlyData.dayStatuses = monthlyData.dayStatuses || {};
+      if (QRTC.isBlankDayRecord(rec)) { delete monthlyData.dayStatuses[key]; } else { monthlyData.dayStatuses[key] = rec; }
+      renderMonthlyDocs(monthlyData);
+    }
+    if (payData) { renderPayDoc(); }
+    var k = apiKey();
+    if (!k) {
+      msg('ds-msg', date + ' ' + (rec.status || '기록대로') + ' — 이 브라우저에만 저장(관리자 키를 넣으면 서버에도 저장)', '');
+      return;
+    }
+    msg('ds-msg', '저장 중…');
+    apiPost({ action: 'setDayStatus', key: k, empId: dsEmpId, date: date, status: rec.status,
+      lateEarlyMin: rec.lateEarlyMin, outingMin: rec.outingMin, memo: rec.memo })
+      .then(function (j) {
+        checkServerVersion(j);
+        if (!j || !j.ok) { msg('ds-msg', '저장 실패: ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
+        msg('ds-msg', date + ' ' + (rec.status || '기록대로') + ' 저장', 'ok');
+      })
+      .catch(function (e) { msg('ds-msg', '서버 저장 실패(이 브라우저에는 저장됨): ' + (e && e.message ? e.message : e), 'bad'); });
+  }
+
+  /** v1.8: 월간 근태 집계 요약 박스 (勤怠集計表) — 사진1처럼 5열을 세로로 채운다 */
+  function summaryBoxHtml(sum) {
+    var items = QRTC.SUMMARY_FIELDS || [];
+    var cols = 5;
+    var rows = Math.ceil(items.length / cols) || 1;
+    var html = '<table class="st"><tbody>';
+    for (var r = 0; r < rows; r++) {
+      html += '<tr>';
+      for (var c = 0; c < cols; c++) {
+        var it = items[c * rows + r];
+        if (!it) { html += '<th></th><td></td>'; continue; }
+        html += '<th>' + esc(it[1]) + '</th><td>' + esc(QRTC.summaryValueText(sum, it[0])) + '</td>';
+      }
+      html += '</tr>';
+    }
+    return html + '</tbody></table>';
+  }
+
+  /** 근태 요약 — 지금 화면의 설정(소정분·휴게·60H)과 일별 구분으로 계산한다 */
+  function summaryFor(month, emp) {
+    var cd = QRTC.normalizeClosingDay(monthlyData && monthlyData.closingDay != null ? monthlyData.closingDay : currentClosingDay());
+    return QRTC.attendanceSummary(month, emp, {
+      closingDay: cd,
+      dayMinutes: att.dayMinutes,
+      breakMode: att.breakMode,
+      month60LimitMin: att.limit60,
+      annualLeaveGranted: annualLeaveGrantedOf((emp && emp.id) || ''),
+      statuses: statusMapFor(monthlyData && monthlyData.dayStatuses)
+    });
+  }
+
+  /** 한 사람분 月次出勤簿 (A4) — v1.6: 회사명·거점·이상 배지·[보정] / v1.7: 마감 기간·深夜 / v1.8: 勤怠集計表·勤怠 열 */
   function buildMonthlyDoc(month, emp) {
     var cd = QRTC.normalizeClosingDay(monthlyData && monthlyData.closingDay != null ? monthlyData.closingDay : currentClosingDay());
     var rows = QRTC.monthlyRows(month, (emp && emp.days) || [], cd);
     var t = (emp && emp.totals) || {};
+    var empId = (emp && emp.id) || '';
     var periodText = (monthlyData && monthlyData.period && monthlyData.period.label) || QRTC.periodLabelJa(month, cd);
+    var statuses = statusMapFor(monthlyData && monthlyData.dayStatuses);
+    var sum = summaryFor(month, emp);
     var trs = rows.map(function (r) {
+      var rec = QRTC.dayStatusOf(statuses, empId, r.date);
       var issues = QRTC.dayIssues(r);
       var main = issues.filter(function (k) { return QRTC.isMainIssue(k); });
       var cls = r.type === 'holiday' ? 'hol' : (r.type === 'sun' ? 'sun' : (r.type === 'sat' ? 'sat' : ''));
@@ -1016,6 +1377,13 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       var rest = String(r.note || '');
       main.forEach(function (k) { rest = rest.split(QRTC.issueLabel(k)).join(''); });
       rest = rest.replace(/\s*\/\s*(\/\s*)*/g, ' / ').replace(/^\s*\/\s*|\s*\/\s*$/g, '').trim();
+      // v1.8: 관리자가 적은 遅早·外出(분)·메모도 비고에 남긴다
+      var extra = [];
+      if (rec.lateEarlyMin) { extra.push('遅早 ' + rec.lateEarlyMin + '分'); }
+      if (rec.outingMin) { extra.push('外出 ' + rec.outingMin + '分'); }
+      if (rec.memo) { extra.push(rec.memo); }
+      var noteText = rest;
+      extra.forEach(function (x) { noteText = noteText ? (noteText + ' / ' + x) : x; });
       var hint = issues.indexOf('open') >= 0 ? '퇴근' : (issues.indexOf('orphan') >= 0 ? '출근' : (r.hasData ? '퇴근' : '출근'));
       // 마감 기간이 두 달에 걸치면 날짜만으로는 어느 달인지 알 수 없다 — '12/15' 로 적는다
       var dateText = cd ? (String(r.date).slice(5, 7) + '/' + String(r.date).slice(8, 10)) : r.day;
@@ -1023,38 +1391,40 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         '<td>' + esc(dateText) + '</td>' +
         '<td>' + esc(r.weekdayJa) + '</td>' +
         '<td>' + esc(r.label) + '</td>' +
+        '<td class="stt">' + esc(rec.status || '') + '</td>' +
         '<td class="l">' + esc(r.holidayName || '') + '</td>' +
         '<td>' + esc(r.inText || '') + '</td>' +
         '<td>' + esc(r.outText || '') + '</td>' +
         '<td>' + esc(r.durationText || '') + '</td>' +
         '<td>' + esc(r.nightText || '') + '</td>' +
-        '<td class="l">' + badges + esc(rest) + '</td>' +
-        '<td class="noprint">' + fixBtn((emp && emp.id) || '', (emp && emp.name) || '', r.date, hint) + '</td>' +
+        '<td class="l">' + badges + esc(noteText) + '</td>' +
+        '<td class="noprint">' + fixBtn(empId, (emp && emp.name) || '', r.date, hint) + '</td>' +
         '</tr>';
     }).join('');
     var el = document.createElement('div');
     el.className = 'doc';
-    el.setAttribute('data-emp', (emp && emp.id) || '');
+    el.setAttribute('data-emp', empId);
     el.innerHTML =
       ((org.company || org.location)
         ? '<div class="doc-org">' + esc(org.company || '') + (org.location ? '<span class="br">' + esc(org.location) + '</span>' : '') + '</div>'
         : '') +
       '<h2 class="doc-t">月 次 出 勤 簿</h2>' +
       '<table class="meta"><tbody>' +
-      '<tr><th>社員番号</th><td>' + esc((emp && emp.id) || '') + '</td><th>氏名</th><td>' + esc((emp && emp.name) || '') + '</td></tr>' +
+      '<tr><th>社員番号</th><td>' + esc(empId) + '</td><th>氏名</th><td>' + esc((emp && emp.name) || '') + '</td></tr>' +
       '<tr><th>対象年月</th><td>' + esc(monthTitleJa(month)) + '</td><th>拠点</th><td>' + esc(org.location || '') + '</td></tr>' +
       '<tr><th>対象期間</th><td colspan="3">' + esc(periodText) + '　（' + esc(QRTC.closingNameJa(cd)) + '）' +
         (monthlyData && monthlyData.locked ? '　<b>※ 締め処理済（마감 확정）</b>' : '') + '</td></tr>' +
       '</tbody></table>' +
+      summaryBoxHtml(sum) +
       '<table class="mt"><thead><tr>' +
-      '<th style="width:' + (cd ? 12 : 8) + 'mm">日</th><th style="width:8mm">曜</th><th style="width:10mm">区分</th>' +
-      '<th style="width:24mm">祝日</th><th style="width:14mm">出勤</th><th style="width:14mm">退勤</th>' +
-      '<th style="width:17mm">勤務時間</th><th style="width:14mm">深夜</th><th>備考</th><th class="noprint" style="width:11mm">補正</th></tr></thead><tbody>' +
+      '<th style="width:' + (cd ? 11 : 7) + 'mm">日</th><th style="width:7mm">曜</th><th style="width:10mm">区分</th>' +
+      '<th style="width:10mm">勤怠</th>' +
+      '<th style="width:21mm">祝日</th><th style="width:13mm">出勤</th><th style="width:13mm">退勤</th>' +
+      '<th style="width:16mm">勤務時間</th><th style="width:13mm">深夜</th><th>備考</th><th class="noprint" style="width:11mm">補正</th></tr></thead><tbody>' +
       trs +
-      '<tr class="total"><td colspan="4" style="text-align:left;padding-left:1.4mm">勤務日数 ' + (t.closedDays || 0) + '日 / 総勤務時間</td>' +
-      '<td colspan="2">' + esc(QRTC.durationJa(t.minutes) || '0分') + '</td>' +
-      '<td>' + (t.hours || 0) + 'h</td>' +
-      '<td>' + (QRTC.durationJa(t.nightMinutes) || '-') + '</td>' +
+      '<tr class="total"><td colspan="5" style="text-align:left;padding-left:1.4mm">勤務日数 ' + (t.closedDays || 0) + '日 / 総労働時間</td>' +
+      '<td colspan="2">' + esc(QRTC.hmColon(sum.minutes.total)) + '</td>' +
+      '<td colspan="2">深夜 ' + esc(QRTC.hmColon(sum.minutes.night)) + '</td>' +
       '<td class="l">' + ((t.openDays || 0) ? ('未退勤 ' + t.openDays + '日') : '') + '</td>' +
       '<td class="noprint"></td></tr>' +
       '</tbody></table>' +
@@ -1062,7 +1432,10 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       '<div class="box"><div class="lab">本人確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
       '<div class="box"><div class="lab">管理者確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
       '</div>' +
-      '<p class="doc-note">※ QR 打刻記録（出勤・退勤・勤務時間・深夜）をもとに作成。深夜は 22:00～翌05:00 の時間帯分のみを数え、割増率は含みません。休憩時間・残業代・有給などの社内規程による計算も含みません。</p>';
+      '<p class="doc-note">※ QR 打刻記録（出勤・退勤・勤務時間・深夜）と勤怠区分（年休・欠勤など）をもとに作成。' +
+      '所定 ' + att.dayMinutes + '分/日（' + (att.dayMinutes / 60) + '時間）・休憩自動控除 ' + esc(QRTC.BREAK_LABEL[att.breakMode] || '') +
+      '・月 ' + (att.limit60 / 60) + '時間超を 月60H超時 として数えています（割増率は含みません）。' +
+      '深夜は 22:00～翌05:00 の時間帯分のみ。休憩・残業代・有給の単価は給与明細書で計算します。</p>';
     return el;
   }
 
@@ -1126,7 +1499,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     }
     document.querySelectorAll('nav button').forEach(function (x) { x.classList.remove('on'); });
     document.querySelector('nav button[data-tab="monthly"]').classList.add('on');
-    ['roster', 'today', 'monthly', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === 'monthly'); });
+    ['roster', 'today', 'monthly', 'pay', 'csv', 'set'].forEach(function (t) { var el = $('tab-' + t); if (el) { el.classList.toggle('on', t === 'monthly'); } });
     $('print-opts').style.display = 'none';
     $('print-root').style.display = 'none';
     document.body.classList.add('pm-monthly');
@@ -1186,6 +1559,277 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       .catch(function (e) { msg('fix-msg', '실패: ' + (e && e.message ? e.message : e), 'bad'); });
   }
 
+  /* ---------------- v1.8: 급여명세서 (給与明細書) ---------------- */
+  function yen(n) {
+    var v = Math.round(Number(n) || 0);
+    var s = String(Math.abs(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return (v < 0 ? '-' : '') + s;
+  }
+  function paySettingsOf(empId) {
+    var raw = null;
+    try { raw = JSON.parse(localStorage.getItem(LSK.payPrefix + String(empId || '').trim()) || 'null'); } catch (e) { raw = null; }
+    return QRTC.normalizePaySettings(raw || {});
+  }
+  function savePaySettingsTo(empId, obj) {
+    try { localStorage.setItem(LSK.payPrefix + String(empId || '').trim(), JSON.stringify(QRTC.normalizePaySettings(obj))); } catch (e) {}
+  }
+  function numBox(id) {
+    var el = $(id);
+    if (!el) { return 0; }
+    var v = String(el.value || '').replace(/[,　\s]/g, '');
+    if (!v) { return 0; }
+    var n = Number(v);
+    return isFinite(n) ? n : 0;
+  }
+  function readPayForm() {
+    return {
+      baseSalary: numBox('p-base'), hourlyWage: numBox('p-wage'), monthlyScheduledHours: numBox('p-mhours'),
+      commuteNonTax: numBox('p-commnon'), commuteTax: numBox('p-commtax'), annualLeaveGranted: numBox('p-algrant'),
+      rates: { overtime: numBox('p-r-ot'), over60: numBox('p-r-60'), night: numBox('p-r-night'), holiday: numBox('p-r-hol') },
+      others: [
+        { label: String($('p-oth1l').value || '').trim(), amount: numBox('p-oth1a') },
+        { label: String($('p-oth2l').value || '').trim(), amount: numBox('p-oth2a') }
+      ],
+      deductions: {
+        health: numBox('p-d-health'), childcare: numBox('p-d-child'), pension: numBox('p-d-pension'),
+        employment: numBox('p-d-emp'), incomeTax: numBox('p-d-tax'), yearEnd: numBox('p-d-year')
+      },
+      carry: { taxable: numBox('p-c-taxable'), social: numBox('p-c-social'), incomeTax: numBox('p-c-tax') }
+    };
+  }
+  function fillPayForm(empId) {
+    var st = paySettingsOf(empId);
+    var setV = function (id, v) { if ($(id)) { $(id).value = v == null ? '' : String(v); } };
+    setV('p-base', st.baseSalary || ''); setV('p-wage', st.hourlyWage || '');
+    setV('p-mhours', st.monthlyScheduledHours || 160);
+    setV('p-commnon', st.commuteNonTax || ''); setV('p-commtax', st.commuteTax || '');
+    setV('p-algrant', st.annualLeaveGranted || '');
+    setV('p-r-ot', st.rates.overtime); setV('p-r-60', st.rates.over60);
+    setV('p-r-night', st.rates.night); setV('p-r-hol', st.rates.holiday);
+    setV('p-oth1l', st.others[0].label); setV('p-oth1a', st.others[0].amount || '');
+    setV('p-oth2l', st.others[1].label); setV('p-oth2a', st.others[1].amount || '');
+    setV('p-d-health', st.deductions.health || ''); setV('p-d-child', st.deductions.childcare || '');
+    setV('p-d-pension', st.deductions.pension || ''); setV('p-d-emp', st.deductions.employment || '');
+    setV('p-d-tax', st.deductions.incomeTax || ''); setV('p-d-year', st.deductions.yearEnd || '');
+    setV('p-c-taxable', st.carry.taxable || ''); setV('p-c-social', st.carry.social || '');
+    setV('p-c-tax', st.carry.incomeTax || '');
+    setV('p-dept', localStorage.getItem(LSK.deptCode) || '');
+    if ($('pay-who')) { $('pay-who').textContent = empId ? ('— ' + empId + ' 설정') : '직원을 고르세요'; }
+    if ($('btn-pay-save')) { $('btn-pay-save').disabled = !empId; }
+  }
+  /** 支払日 기본값 — 마감 월의 다음 달 15일 */
+  function payDateDefault(month) {
+    var m = /^(\d{4})-(\d{2})$/.exec(String(month || ''));
+    if (!m) { return ''; }
+    var y = +m[1], mo = +m[2] + 1;
+    if (mo > 12) { mo = 1; y++; }
+    return y + '-' + ('0' + mo).slice(-2) + '-15';
+  }
+  function payEmpList() {
+    var all = (roster || []).map(function (e) { return { id: e.id, name: e.name }; });
+    ((payMonthly && payMonthly.employees) || []).forEach(function (e) { all.push({ id: e.id, name: e.name }); });
+    return all;
+  }
+  function initPayTab() {
+    if (!window.QRTC || typeof QRTC.payrollFromSummary !== 'function') { return; }
+    if ($('p-month') && !$('p-month').value) { $('p-month').value = QRTC.currentMonthJst(); }
+    if ($('p-closing')) { $('p-closing').value = String(currentClosingDay()); }
+    var sel = $('p-emp');
+    if (sel) {
+      fillEmpSelect(sel, payEmpList(), sel.value);
+      if (!sel.value && roster.length) { sel.value = roster[0].id; }
+      fillPayForm(sel.value);
+    }
+    if ($('p-paydate') && !$('p-paydate').value) { $('p-paydate').value = payDateDefault($('p-month').value); }
+  }
+  function computePay() {
+    if (!payData || !payData.emp) { return; }
+    var empId = payData.emp.id;
+    var set = paySettingsOf(empId);
+    var statuses = QRTC.mergeDayStatuses(localStatuses, payData.monthlyStatuses || {});
+    var per = QRTC.closingPeriod(payData.month, payData.cd);
+    payData.sum = QRTC.attendanceSummary(payData.month, payData.emp, {
+      closingDay: payData.cd, dayMinutes: att.dayMinutes, breakMode: att.breakMode,
+      month60LimitMin: att.limit60, annualLeaveGranted: set.annualLeaveGranted, statuses: statuses
+    });
+    payData.pay = QRTC.payrollFromSummary(payData.sum, set, {
+      month: payData.month, payDate: String($('p-paydate') && $('p-paydate').value || ''),
+      closingDate: per ? per.endDate : '', empId: empId, name: payData.emp.name, empCode: empId,
+      deptCode: String(localStorage.getItem(LSK.deptCode) || '')
+    });
+    renderPayDoc();
+  }
+  function loadPay(suffix) {
+    var key = apiKey();
+    if (!key) { msg('pay-msg', '설정 탭의 관리자 키를 넣으세요. (서버 스크립트 속성 ADMIN_KEY)', 'bad'); return; }
+    var sel = $('p-emp');
+    var empId = String(sel && sel.value || '').trim();
+    if (!empId) { msg('pay-msg', '직원을 고르세요.', 'bad'); return; }
+    var month = String($('p-month').value || '').trim();
+    if (!/^\d{4}-\d{2}$/.test(month)) { month = QRTC.currentMonthJst(); $('p-month').value = month; }
+    var cd = QRTC.normalizeClosingDay($('p-closing').value);
+    msg('pay-msg', '불러오는 중…');
+    apiGet('action=monthly&key=' + encodeURIComponent(key) + '&month=' + encodeURIComponent(month) +
+      '&closingDay=' + cd + '&empId=' + encodeURIComponent(empId) + '&t=' + Date.now())
+      .then(function (j) {
+        checkServerVersion(j);
+        if (!j || !j.ok) { msg('pay-msg', '실패: ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
+        payMonthly = j;
+        var emp = (j.employees || [])[0];
+        if (!emp) {
+          payData = null;
+          $('pay-root').innerHTML = '<p class="muted">이 기간에 그 직원의 기록이 없습니다. (연월·마감일·직원을 확인하세요)</p>';
+          msg('pay-msg', '기록 없음 — ' + month + ' · ' + empId, 'bad');
+          return;
+        }
+        payData = { month: j.month || month, cd: QRTC.normalizeClosingDay(j.closingDay != null ? j.closingDay : cd), emp: emp, monthlyStatuses: j.dayStatuses || {} };
+        if ($('p-month')) { $('p-month').value = payData.month; }
+        if (!$('p-paydate').value) { $('p-paydate').value = payDateDefault(payData.month); }
+        computePay();
+        msg('pay-msg', payData.month + ' · ' + empId + ' · ' + (j.generatedJst || '') + (suffix ? ' · ' + suffix : ''), 'ok');
+      })
+      .catch(function (e) { msg('pay-msg', '실패: ' + (e && e.message ? e.message : e), 'bad'); });
+  }
+  /** 급여 표 한 블록 — 항목 5칸씩, 아래에 합계 줄 */
+  function payBlock(label, items, foot) {
+    var cols = 5;
+    var chunks = [];
+    for (var i = 0; i < (items || []).length; i += cols) { chunks.push(items.slice(i, i + cols)); }
+    if (!chunks.length) { chunks.push([]); }
+    var html = '<table><tbody>';
+    chunks.forEach(function (ch, ci) {
+      html += '<tr>';
+      if (ci === 0) { html += '<th class="vt" rowspan="' + (chunks.length * 2 + 1) + '">' + esc(label) + '</th>'; }
+      for (var c = 0; c < cols; c++) { html += '<th>' + esc(ch[c] ? ch[c].label : '') + '</th>'; }
+      html += '</tr><tr>';
+      for (var d = 0; d < cols; d++) { html += '<td class="num">' + (ch[d] ? esc(ch[d].text) : '') + '</td>'; }
+      html += '</tr>';
+    });
+    var f = foot || [];
+    html += '<tr>';
+    if (f.length === 1) {
+      html += '<td colspan="' + (cols - 1) + '" class="sum">' + esc(f[0].label) + '</td><td class="sum">' + esc(f[0].text) + '</td>';
+    } else if (f.length) {
+      f.forEach(function (x, i) {
+        html += '<td colspan="' + (i === f.length - 1 ? (cols - 2 * (f.length - 1)) : 2) + '" class="sum">' + esc(x.label) + ' ' + esc(x.text) + '</td>';
+      });
+    } else {
+      html += '<td colspan="' + cols + '" class="sum"></td>';
+    }
+    html += '</tr></tbody></table>';
+    return html;
+  }
+  function renderPayDoc() {
+    var root = $('pay-root');
+    if (!root) { return; }
+    if (!payData || !payData.pay) { root.innerHTML = ''; return; }
+    var p = payData.pay;
+    var a = p.attendance;
+    var leave = a.annualLeaveLeft || {};
+    var earnings = (p.earnings || []).filter(function (e) { return e.amount || e.key === 'base'; })
+      .map(function (e) { return { label: e.label, text: yen(e.amount) }; });
+    var deductions = (p.deductions || []).map(function (d) { return { label: d.label, text: yen(d.amount) }; });
+    var attItems = [
+      { label: '出勤日数', text: QRTC.daysText(a.attendanceDays) },
+      { label: '年休日数', text: QRTC.daysText(a.paidLeaveDays) },
+      { label: '所定時間', text: QRTC.hmColon(a.scheduledMinutes) },
+      { label: '有給時間', text: QRTC.hmColon(a.paidLeaveMinutes) },
+      { label: '所定外(法定外)勤務', text: QRTC.hmColon(a.overtimeMinutes) },
+      { label: '深夜勤務', text: QRTC.hmColon(a.nightMinutes) },
+      { label: '休日勤務', text: QRTC.hmColon(a.holidayMinutes) },
+      { label: '総勤務時間', text: QRTC.hmColon(a.totalMinutes) }
+    ];
+    var sumItems = [
+      { label: '社会保険合計', text: yen(p.socialTotal) },
+      { label: '課税対象額', text: yen(p.taxableTotal) },
+      { label: '非課税総額', text: yen(p.nonTaxTotal) },
+      { label: '社会保険料累計', text: yen(p.carry.social) },
+      { label: '課税支給額累計', text: yen(p.carry.taxable) }
+    ];
+    var el = document.createElement('div');
+    el.className = 'pdoc';
+    el.setAttribute('data-emp', p.empId);
+    el.innerHTML =
+      ((org.company || org.location)
+        ? '<div class="p-org">' + esc(org.company || '') + (org.location ? '（' + esc(org.location) + '）' : '') + '</div>'
+        : '') +
+      '<h2 class="p-t">給 与 明 細 書</h2>' +
+      '<div class="p-head">' +
+      '<div class="cell"><span class="k">部署コード</span>' + esc(p.deptCode || '—') + '</div>' +
+      '<div class="cell"><span class="k">従業員コード</span>' + esc(p.empCode ? (p.empCode + ' (' + p.empId + ')') : p.empId) + '</div>' +
+      '<div class="cell" style="flex:2"><span class="k">氏名</span>' + esc(p.name || '') + '</div>' +
+      '</div>' +
+      '<div class="p-date">' + esc(monthTitleJa(p.month)) + '分　／　支払日：' + esc(jpDate(p.payDate)) +
+      '　／　給与締め日：' + esc(jpDate(p.closingDate)) + '</div>' +
+      '<div class="p-net"><span class="k">差引支給額</span><span class="v">¥ ' + yen(p.netPay) + '</span></div>' +
+      payBlock('支給', earnings, [{ label: '支給額合計', text: '¥ ' + yen(p.earningsTotal) }]) +
+      payBlock('控除', deductions, [{ label: '控除額合計', text: '¥ ' + yen(p.deductionsTotal) }]) +
+      payBlock('勤怠', attItems, [
+        { label: '年休残日数', text: leave && leave.leftKnown ? QRTC.daysText(leave.left) : '—' },
+        { label: '時給', text: '¥ ' + yen(p.hourlyWage) }
+      ]) +
+      payBlock('合計', sumItems, [
+        { label: '送金支給額', text: yen(p.transferPay) },
+        { label: '現金支給額', text: yen(p.cashPay) }
+      ]) +
+      '<p class="p-note">※ QR 打刻記録と勤怠区分から自動計算（1日所定 ' + att.dayMinutes + '分・休憩自動控除 ' +
+      esc(QRTC.BREAK_LABEL[att.breakMode] || '') + '）。法外残業 ' + (p.settings.rates.overtime) + '倍・月60H超 ' +
+      (p.settings.rates.over60) + '倍・深夜 ' + (p.settings.rates.night) + '倍・休日 ' + (p.settings.rates.holiday) +
+      '倍。健康保険・年金・雇用保険・所得税は会社の実際の金額を入力した値です（自動計算なし）。</p>' +
+      '<div class="p-sign"><div class="box">受取人 署名</div><div class="box">支給責任者 署名</div></div>';
+    root.innerHTML = '';
+    root.appendChild(el);
+    if ($('pay-summary')) {
+      $('pay-summary').innerHTML =
+        '<span class="pill">' + esc(p.month || '') + '分</span>' +
+        '<span class="pill">' + esc(p.name || '') + ' (' + esc(p.empId) + ')</span>' +
+        '<span class="pill">支給 ¥' + yen(p.earningsTotal) + '</span>' +
+        '<span class="pill">控除 ¥' + yen(p.deductionsTotal) + '</span>' +
+        '<span class="pill ok">差引 ¥' + yen(p.netPay) + '</span>' +
+        '<span class="pill">所定外 ' + QRTC.hmColon(a.overtimeMinutes) + '</span>' +
+        '<span class="pill">深夜 ' + QRTC.hmColon(a.nightMinutes) + '</span>';
+    }
+  }
+  function jpDate(v) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(v || ''));
+    return m ? (m[1] + '年' + (+m[2]) + '月' + (+m[3]) + '日') : String(v || '');
+  }
+  function savePaySettingsForm(silent) {
+    var sel = $('p-emp');
+    var empId = String(sel && sel.value || '').trim();
+    if (!empId) { msg('pay-set-msg', '직원을 고르세요.', 'bad'); return; }
+    try { localStorage.setItem(LSK.deptCode, String($('p-dept').value || '').trim()); } catch (e) {}
+    savePaySettingsTo(empId, readPayForm());
+    if (!silent) { msg('pay-set-msg', '저장했습니다. 바꾼 값으로 다시 계산합니다.', 'ok'); }
+    if (payData && payData.emp && payData.emp.id === empId) { computePay(); }
+  }
+  function printPay() {
+    if (!payData || !payData.pay) { msg('pay-msg', '먼저 [불러오기 / 계산]을 누르세요.', 'bad'); return; }
+    showTab('pay');
+    document.body.classList.add('pm-pay');
+    setTimeout(function () { window.print(); }, 60);
+  }
+  window.addEventListener('afterprint', function () { document.body.classList.remove('pm-pay'); });
+  function downloadPayCsv() {
+    if (!payData || !payData.pay) { msg('pay-msg', '먼저 [불러오기 / 계산]을 누르세요.', 'bad'); return; }
+    var csv = QRTC.payrollCsv(payData.pay, { company: org.company, location: org.location });
+    if (download('給与明細書_' + (payData.pay.month || '') + '_' + payData.pay.empId + '.csv', csv)) {
+      msg('pay-msg', 'CSV를 내려받았습니다 (급여명세서).', 'ok');
+    }
+  }
+  /** 탭 전환 — 화면·인쇄 영역을 함께 맞춘다 */
+  function showTab(name) {
+    document.querySelectorAll('nav button').forEach(function (x) {
+      x.classList.toggle('on', x.getAttribute('data-tab') === name);
+    });
+    ['roster', 'today', 'monthly', 'pay', 'csv', 'set'].forEach(function (t) {
+      var el = $('tab-' + t);
+      if (el) { el.classList.toggle('on', t === name); }
+    });
+    if ($('print-opts')) { $('print-opts').style.display = name === 'roster' ? '' : 'none'; }
+    if ($('print-root')) { $('print-root').style.display = name === 'roster' ? '' : 'none'; }
+  }
+
   /* ---------------- 태블릿 설정 QR (v1.5) ---------------- */
   function renderSetupQr() {
     if (typeof QRTC.makeSetupPayload !== 'function') {
@@ -1218,12 +1862,14 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   /* ---------------- 이벤트 ---------------- */
   document.querySelectorAll('nav button').forEach(function (b) {
     b.addEventListener('click', function () {
-      document.querySelectorAll('nav button').forEach(function (x) { x.classList.remove('on'); });
-      b.classList.add('on');
-      ['roster', 'today', 'monthly', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === b.getAttribute('data-tab')); });
-      $('print-opts').style.display = b.getAttribute('data-tab') === 'roster' ? '' : 'none';
-      $('print-root').style.display = b.getAttribute('data-tab') === 'roster' ? '' : 'none';
-      if (b.getAttribute('data-tab') === 'today' && !$('today-body').children.length) { loadToday(); }
+      var name = b.getAttribute('data-tab');
+      showTab(name);
+      if (name === 'today' && !$('today-body').children.length) { loadToday(); }
+      if (name === 'pay') {
+        initPayTab();
+        if (!payData && apiKey() && $('p-emp').value) { loadPay(); }
+      }
+      if (name === 'monthly' && monthlyData) { renderDayStatusEditor(); }
     });
   });
 
@@ -1246,7 +1892,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   $('btn-print').addEventListener('click', function () {
     document.querySelectorAll('nav button').forEach(function (x) { x.classList.remove('on'); });
     document.querySelector('nav button[data-tab="roster"]').classList.add('on');
-    ['roster', 'today', 'monthly', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === 'roster'); });
+    ['roster', 'today', 'monthly', 'pay', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === 'roster'); });
     $('print-opts').style.display = '';
     $('print-root').style.display = '';
     renderPrint();
@@ -1352,6 +1998,55 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     ev.preventDefault();
     openFix(b.getAttribute('data-emp'), b.getAttribute('data-name'), b.getAttribute('data-date'), b.getAttribute('data-hint'));
   });
+  /* v1.8 — 근태 구분 입력 · 계산 기준 · 급여명세서 */
+  if ($('btn-save-att')) { $('btn-save-att').addEventListener('click', saveAttSettings); }
+  if ($('ds-emp')) {
+    $('ds-emp').addEventListener('change', function () {
+      dsEmpId = String($('ds-emp').value || '');
+      renderDayStatusEditor();
+    });
+  }
+  if ($('btn-ds-reload')) {
+    $('btn-ds-reload').addEventListener('click', function () {
+      if (monthlyData) { loadMonthly('근태 구분 다시 읽기'); } else { msg('ds-msg', '먼저 [불러오기]로 마감표를 만드세요.', 'bad'); }
+    });
+  }
+  if ($('ds-body')) {
+    $('ds-body').addEventListener('change', function (ev) {
+      var tr = ev.target;
+      while (tr && tr.tagName !== 'TR') { tr = tr.parentNode; }
+      if (tr && tr.getAttribute && tr.getAttribute('data-date')) { saveDayStatusRow(tr); }
+    });
+  }
+  if ($('p-emp')) {
+    $('p-emp').addEventListener('change', function () {
+      var id = String($('p-emp').value || '');
+      fillPayForm(id);
+      if (payData && payData.emp && payData.emp.id !== id) {
+        payData = null;
+        if ($('pay-root')) { $('pay-root').innerHTML = ''; }
+        if ($('pay-summary')) { $('pay-summary').innerHTML = ''; }
+      }
+      if ($('p-paydate')) { $('p-paydate').value = payDateDefault($('p-month').value); }
+      if (apiKey()) { loadPay(); }
+    });
+  }
+  if ($('btn-pay-load')) { $('btn-pay-load').addEventListener('click', function () { loadPay(); }); }
+  if ($('btn-pay-save')) { $('btn-pay-save').addEventListener('click', function () { savePaySettingsForm(false); }); }
+  if ($('btn-pay-recalc')) {
+    $('btn-pay-recalc').addEventListener('click', function () {
+      savePaySettingsForm(true);
+      loadPay('설정 저장 후 다시 계산');
+    });
+  }
+  if ($('btn-pay-print')) { $('btn-pay-print').addEventListener('click', printPay); }
+  if ($('btn-pay-csv')) { $('btn-pay-csv').addEventListener('click', downloadPayCsv); }
+  if ($('p-paydate')) { $('p-paydate').addEventListener('change', function () { if (payData && payData.pay) { computePay(); } }); }
+  if ($('p-month')) {
+    $('p-month').addEventListener('change', function () {
+      if ($('p-paydate')) { $('p-paydate').value = payDateDefault($('p-month').value); }
+    });
+  }
   $('btn-setup-qr').addEventListener('click', renderSetupQr);
   $('btn-copy-setup-link').addEventListener('click', copySetupLink);
 
@@ -1366,6 +2061,8 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     resetForm();
     renderTable();
     $('hdr-sub').textContent = roster.length ? roster.length + '명 명부' : '명부 없음 — 샘플이나 CSV로 시작하세요';
+    initPayTab();
+    renderDayStatusEditor();
   }
   if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', init); } else { init(); }
 })();
