@@ -375,6 +375,7 @@
         <label class="f">과세 통근수당 <input type="text" id="p-commtax" inputmode="numeric" placeholder="0"></label>
         <label class="f">연차 부여일수 <input type="text" id="p-algrant" inputmode="decimal" placeholder="20"></label>
         <label class="f">部署コード <input type="text" id="p-dept" placeholder="01020101"></label>
+        <label class="f">従業員コード (비우면 사번) <input type="text" id="p-empcode" placeholder="005098"></label>
       </div>
       <h3 style="font-size:13px;margin:14px 0 6px" class="muted">가산율 (회사 규정에 맞게)</h3>
       <div class="grid">
@@ -1588,6 +1589,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     return {
       baseSalary: numBox('p-base'), hourlyWage: numBox('p-wage'), monthlyScheduledHours: numBox('p-mhours'),
       commuteNonTax: numBox('p-commnon'), commuteTax: numBox('p-commtax'), annualLeaveGranted: numBox('p-algrant'),
+      empCode: String(($('p-empcode') && $('p-empcode').value) || '').trim(),
       rates: { overtime: numBox('p-r-ot'), over60: numBox('p-r-60'), night: numBox('p-r-night'), holiday: numBox('p-r-hol') },
       others: [
         { label: String($('p-oth1l').value || '').trim(), amount: numBox('p-oth1a') },
@@ -1617,6 +1619,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     setV('p-c-taxable', st.carry.taxable || ''); setV('p-c-social', st.carry.social || '');
     setV('p-c-tax', st.carry.incomeTax || '');
     setV('p-dept', localStorage.getItem(LSK.deptCode) || '');
+    setV('p-empcode', st.empCode || '');
     if ($('pay-who')) { $('pay-who').textContent = empId ? ('— ' + empId + ' 설정') : '직원을 고르세요'; }
     if ($('btn-pay-save')) { $('btn-pay-save').disabled = !empId; }
   }
@@ -1660,7 +1663,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     });
     payData.pay = QRTC.payrollFromSummary(payData.sum, set, {
       month: payData.month, payDate: String($('p-paydate') && $('p-paydate').value || ''),
-      closingDate: per ? per.endDate : '', empId: empId, name: payData.emp.name, empCode: empId,
+      closingDate: per ? per.endDate : '', empId: empId, name: payData.emp.name, empCode: (set.empCode || empId),
       deptCode: String(localStorage.getItem(LSK.deptCode) || '')
     });
     renderPayDoc();
