@@ -248,7 +248,7 @@
   </div>
 </div>
 
-<script src="lib/qr-tc-core.js"></script>
+<script src="lib/qr-tc-core.js?v=1.5.0"></script>
 <script src="lib/jsQR.js"></script>
 <script>
 (function () {
@@ -864,7 +864,7 @@
   function onQrText(text) {
     if (S.screen !== 'scan' || S.posting) { return; }
     if (S.scanMode === 'setup') { onSetupQr(text); return; }
-    if (QRTC.isSetupPayload(text)) { return; }     // 설정 QR을 打刻로 보내지 않는다
+    if (typeof QRTC.isSetupPayload === 'function' && QRTC.isSetupPayload(text)) { return; }     // 설정 QR을 打刻로 보내지 않는다
     var token = QRTC.parseQrPayload(text);
     if (!token) { return; }                         // 다른 QR은 조용히 무시
     S.posting = true;
@@ -1262,6 +1262,7 @@
 
   /** 설정 QR을 찍었다 — 틀린 QR이면 계속 스캔, 맞으면 설정 화면으로 돌아가 적용 */
   function onSetupQr(text) {
+    if (typeof QRTC.parseSetupPayload !== 'function') { showToast(T('setupBad')); return; }
     var cfg = QRTC.parseSetupPayload(text);
     if (!cfg.ok) { showToast(T('setupBad')); return; }
     S.posting = true;
@@ -1279,6 +1280,7 @@
 
   /** index.html?cfg=PKLSET1%3A… 로 열렸을 때 — 관리 비밀번호를 지나야 적용된다 */
   function setupFromLocation() {
+    if (!window.QRTC || typeof QRTC.setupFromQuery !== 'function') { return; }   // 오래된 라이브러리가 캐시된 경우
     var cfg = QRTC.setupFromQuery(String(location.search || ''));
     if (!cfg) {
       if (/[?&]cfg=/.test(String(location.search || ''))) { showToast(T('setupBad')); }
@@ -1352,7 +1354,7 @@
       var prev = S.url; S.url = url;
       $('set-status').textContent = '...';
       apiGetHealth().then(function (j) {
-        var warn = QRTC.needsServerUpdate(j && j.version) ? ' — ' + T('needServerUpdate') : '';
+        var warn = (typeof QRTC.needsServerUpdate === 'function' && QRTC.needsServerUpdate(j && j.version)) ? ' — ' + T('needServerUpdate') : '';
         $('set-status').textContent = T('testOk', { v: j.version || '?', t: j.serverTimeJst || '' }) + warn;
         setDot(true);
         setTodayChip(j && j.todayPunches);

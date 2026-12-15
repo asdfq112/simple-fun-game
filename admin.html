@@ -349,7 +349,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <div id="print-root"></div>
 </main>
 
-<script src="lib/qr-tc-core.js"></script>
+<script src="lib/qr-tc-core.js?v=1.5.0"></script>
 <script src="lib/qrcode-generator.js"></script>
 <script>
 (function () {
@@ -584,7 +584,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     msg('set-msg', '확인 중…');
     apiGet('action=health&t=' + Date.now()).then(function (j) {
       checkServerVersion(j);
-      if (j && j.ok) { msg('set-msg', '연결 OK · v' + (j.version || '?') + ' · 서버 시각 ' + (j.serverTimeJst || '') + ' · 직원 ' + (j.employees == null ? '?' : j.employees) + '명 / 로그 ' + (j.logRows == null ? '?' : j.logRows) + '행' + (QRTC.needsServerUpdate(j.version) ? ' — ⚠ 새 Code.gs 배포 필요' : ''), QRTC.needsServerUpdate(j.version) ? 'bad' : 'ok'); }
+      if (j && j.ok) { msg('set-msg', '연결 OK · v' + (j.version || '?') + ' · 서버 시각 ' + (j.serverTimeJst || '') + ' · 직원 ' + (j.employees == null ? '?' : j.employees) + '명 / 로그 ' + (j.logRows == null ? '?' : j.logRows) + '행' + ((typeof QRTC.needsServerUpdate === 'function' && QRTC.needsServerUpdate(j.version)) ? ' — ⚠ 새 Code.gs 배포 필요' : ''), (typeof QRTC.needsServerUpdate === 'function' && QRTC.needsServerUpdate(j.version)) ? 'bad' : 'ok'); }
       else { msg('set-msg', '서버 응답 이상: ' + ((j && j.message) || JSON.stringify(j)), 'bad'); }
     }).catch(function (e) {
       msg('set-msg', '연결 실패: ' + (e && e.message ? e.message : e) + ' — (1) URL 확인 (2) 배포 액세스 "모든 사용자" (3) 이 파일을 http(s)로 열었는지 확인', 'bad');
@@ -699,7 +699,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   /** 응답의 version 이 이 화면이 요구하는 버전보다 낮으면 상단에 '새 Code.gs 배포 필요' 안내 */
   function checkServerVersion(j) {
     var el = $('ver-warn');
-    if (!el) { return false; }
+    if (!el || typeof QRTC.needsServerUpdate !== 'function') { return false; }
     var v = j && j.version;
     if (!QRTC.needsServerUpdate(v)) { el.style.display = 'none'; el.innerHTML = ''; return false; }
     el.style.display = '';
@@ -732,6 +732,9 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   }
 
   function loadMonthly() {
+    if (!window.QRTC || typeof QRTC.monthlyRows !== 'function') {
+      msg('monthly-msg', '이 페이지를 새로고침(Ctrl+F5)해 주세요 — 라이브러리 버전이 다릅니다.', 'bad'); return;
+    }
     var key = apiKey();
     if (!key) { msg('monthly-msg', '설정 탭의 관리자 키를 넣으세요. (서버 스크립트 속성 ADMIN_KEY)', 'bad'); return; }
     var month = String($('m-month').value || '').trim();
@@ -843,6 +846,9 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
 
   /* ---------------- 태블릿 설정 QR (v1.5) ---------------- */
   function renderSetupQr() {
+    if (typeof QRTC.makeSetupPayload !== 'function') {
+      msg('setup-qr-msg', '이 페이지를 새로고침(Ctrl+F5)해 주세요 — 라이브러리 버전이 다릅니다.', 'bad'); return;
+    }
     var url = String(localStorage.getItem(LSK.url) || '').trim() || String($('s-url').value || '').trim();
     if (!url) { msg('setup-qr-msg', '먼저 위 칸에 /exec URL을 넣고 [저장]을 눌러 주세요.', 'bad'); $('setup-qr-wrap').style.display = 'none'; return; }
     var payload = QRTC.makeSetupPayload(url);
