@@ -1,6 +1,6 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.6.0
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.7.0
  * ============================================================
  *  구성
  *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계" / "월별 합계" / "연도별 합계"
@@ -13,6 +13,23 @@
  *   3) 편집기에서 setup() 한 번 실행 → 탭·머리글·샘플 5명·서식 준비
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
+ *
+ *  v1.7.0 변경 (지윤 님 요청: 마감일 · 심야근무 · 실수 방지 3종)
+ *   1. 급여 마감일(締め日) — action=monthly 가 closingDay 를 받는다.
+ *      0=말일(기본) · 10 · 15 · 20 · 25. 20일이면 기간은 '전월 21일 ~ 당월 20일'.
+ *      응답에 period{startDate,endDate,label,name} 을 넣고, 일자별·합계는 그 기간만 센다.
+ *   2. 심야근무(22:00~다음날 05:00) — 근로기준법의 고정 시간대분을 분으로 센다.
+ *      nightMinutes_(출근,퇴근) 순수 함수로 자정 넘김·24시간 이상·낮밤 걸침을 모두 정확히 계산해
+ *      action=monthly 의 날짜별 nightMinutes 와 totals.nightMinutes 로 돌려준다. (할증률은 회사 규정 — 여기서 정하지 않는다)
+ *   3. 직전 타각 취소(誤打刻取消) — action=undoPunch.
+ *      본인 토큰이 맞고 그 打刻이 UNDO_WINDOW_SEC(60초) 안이면 취소한다.
+ *      打刻로그 줄은 지우지 않고 구분을 '출근(취소)' 로 바꾸고 D칸 메모를 남긴다(기록 보존).
+ *      근무집계는 되돌린다 — 출근 취소=열린 줄 비우기, 퇴근 취소=퇴근·근무시간 비우기(이미 마감된 줄은 건드리지 않는다).
+ *      취소된 로그 줄은 today·monthly·lastPunch 계산에서 빼진다(출퇴근 토글이 엉키지 않는다).
+ *   4. 월 마감 잠금(締め処理) — action=lockMonth / unlockMonth (관리자 키 필수).
+ *      기간 키 'YYYY-MM_closingDay' 를 스크립트 속성(lock:…)에 저장하고,
+ *      잠긴 기간의 날짜는 action=correct 에서 수정을 막는다(MONTH_LOCKED — 해제 후 수정 가능).
+ *   5. 시트 구조(6탭)는 그대로다. setup() 재실행 불필요 — 새 탭·새 열을 만들지 않는다.
  *
  *  v1.6.0 변경 (지윤 님 요청: 효과음 · 근태 보정 · CSV · 회사명)
  *   1. action=correct (관리자 키 필요, POST) — 관리자 근태 보정.
@@ -114,8 +131,12 @@ var CFG = {
   OFFLINE_FUTURE_MIN: 10,          // v1.4: 태블릿 시계가 앞서 있어도 받아 주는 한도(분)
   LONG_SHIFT_MIN: 720,             // v1.6: 이 시간(분) 이상 한 줄은 '長時間' 으로 표시 (사실 표시만, 규정 아님)
   ALERT_TO: '',                    // v1.6: 미퇴근 알림 받을 주소. 비우면 "스크립트 속성 ALERT_TO"
+  UNDO_WINDOW_SEC: 60,             // v1.7: 직전 타각 취소(誤打刻取消)를 받아 주는 시간(초)
+  DEFAULT_CLOSING_DAY: 0,          // v1.7: 급여 마감일 기본값 — 0=말일(末日), 10/15/20/25
+  NIGHT_START_HOUR: 22,            // v1.7: 심야(深夜) 시작 — 22:00
+  NIGHT_END_HOUR: 5,               // v1.7: 심야 끝 — 다음날 05:00
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
-  VERSION: '1.6.0'
+  VERSION: '1.7.0'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
@@ -324,6 +345,7 @@ function summarizeDay_(logRows, dateStr, empList, nowMs) {
       if (!id) { continue; }
       var s = slot(id, String(r[2] == null ? '' : r[2]).trim());
       var kind = String(r[3] == null ? '' : r[3]).trim();
+      if (isCanceledKind_(kind)) { continue; }            // v1.7: 취소된 打刻은 그날 기록에서 뺀다
       var ms = parseJst_(t);
       s.count++;
       if (kind === '출근' && !s.firstIn) { s.firstIn = t; }
@@ -592,21 +614,159 @@ function hmOf_(v) {
   return p2_(+m[1]) + ':' + m[2];
 }
 
+/* ------------------------------------------------------------------
+ * v1.7 — 급여 마감일(締め日) · 심야(深夜) 시간 (순수 함수 · 시트 없이 테스트)
+ *   회사 규정(할증률·휴게)은 여기서 정하지 않는다. '기간'과 '몇 분'만 센다.
+ * ------------------------------------------------------------------ */
+
+var CLOSING_DAYS_ = [0, 10, 15, 20, 25];
+
+/** 0(말일) · 10 · 15 · 20 · 25 만 허용. 그 밖의 값·빈 값은 0(말일). */
+function normalizeClosingDay_(v) {
+  if (v == null) { return 0; }
+  var s = String(v).trim();
+  if (!s) { return 0; }
+  var n = parseInt(s, 10);
+  if (!isFinite(n)) { return 0; }
+  return CLOSING_DAYS_.indexOf(n) >= 0 ? n : 0;
+}
+
+/** 0 → '末日', 20 → '20日締め' */
+function closingNameJa_(closingDay) {
+  var cd = normalizeClosingDay_(closingDay);
+  return cd ? (cd + '日締め') : '末日';
+}
+
+/** 그 달의 일수 (UTC로 계산 — 서머타임 없음) */
+function daysInMonth_(y, m) {
+  y = Number(y); m = Number(m);
+  if (!(y > 0) || !(m >= 1 && m <= 12)) { return 0; }
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+
 /**
- * 월별 마감표 자료 — 순수 함수 (v1.5)
- *   month   : 'YYYY-MM'
- *   workRows: 근무집계 데이터 행 (A~I: 근무일,사번,이름,출근,퇴근,분,시간,연도,연월)
- *   logRows : 打刻로그 데이터 행 (A~D) — 5번째에 셀 메모가 있으면 함께 본다(오프라인 補記 표시용)
- *   empList : 직원 시트 ['사번','이름'] (표 순서는 명부 순서)
- *   empId   : '' 이면 전원
- * 반환: { month, employees:[{id,name,days:[...],totals:{...}}], totals:{...} }
- *   days[] = { date, in:'HH:MM', out:'HH:MM', minutes, hours, shifts, punches, note }
- *   note 는 사실만: 補記(オフライン) / 未退勤 / 退勤のみ / 複数回 / 打刻のみ
+ * 'YYYY-MM' + 마감일 → { month, closingDay, startDate, endDate, days:['YYYY-MM-DD', …] }
+ * month 는 '기간이 끝나는 달'이다. 20일 마감 · 2026-12 → 2026-11-21 ~ 2026-12-20.
+ * 형식이 틀리면 null.
  */
-function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
+function closingPeriod_(monthStr, closingDay) {
+  var m = parseMonth_(monthStr);
+  if (!m) { return null; }
+  var y = +m.slice(0, 4), mo = +m.slice(5, 7);
+  var cd = normalizeClosingDay_(closingDay);
+  var startDate, endDate;
+  if (!cd) {
+    startDate = m + '-01';
+    endDate = m + '-' + p2_(daysInMonth_(y, mo));
+  } else {
+    endDate = m + '-' + p2_(Math.min(cd, daysInMonth_(y, mo)));
+    var py = y, pm = mo - 1;
+    if (pm < 1) { pm = 12; py--; }
+    startDate = py + '-' + p2_(pm) + '-' + p2_(Math.min(cd + 1, daysInMonth_(py, pm)));
+  }
+  var days = [];
+  var t0 = Date.UTC(+startDate.slice(0, 4), +startDate.slice(5, 7) - 1, +startDate.slice(8, 10));
+  var t1 = Date.UTC(+endDate.slice(0, 4), +endDate.slice(5, 7) - 1, +endDate.slice(8, 10));
+  for (var i = 0; i < 400 && t0 + i * 86400000 <= t1; i++) {
+    var d = new Date(t0 + i * 86400000);
+    days.push(d.getUTCFullYear() + '-' + p2_(d.getUTCMonth() + 1) + '-' + p2_(d.getUTCDate()));
+  }
+  return { month: m, closingDay: cd, startDate: startDate, endDate: endDate, days: days };
+}
+
+/** '2026年11月21日～2026年12月20日' — 마감표·CSV·인쇄의 対象期間 */
+function periodLabelJa_(monthStr, closingDay) {
+  var p = closingPeriod_(monthStr, closingDay);
+  if (!p) { return ''; }
+  var f = function (s) { return (+s.slice(0, 4)) + '年' + (+s.slice(5, 7)) + '月' + (+s.slice(8, 10)) + '日'; };
+  return f(p.startDate) + '～' + f(p.endDate);
+}
+
+/** 'YYYY-MM-DD HH:MM' / 'HH:MM' → JST ms. 틀리면 NaN. */
+function parseTimeMs_(v) {
+  var s = String(v == null ? '' : v).trim();
+  if (!s) { return NaN; }
+  var m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+  if (m) {
+    var y = +m[1], mo = +m[2], da = +m[3], hh = +m[4], mi = +m[5];
+    if (mo < 1 || mo > 12 || da < 1 || da > daysInMonth_(y, mo) || hh > 23 || mi > 59) { return NaN; }
+    return Date.UTC(y, mo - 1, da, hh, mi, +(m[6] || 0)) - 9 * 3600 * 1000;
+  }
+  m = /^(\d{1,2}):(\d{2})$/.exec(s);
+  if (m) {
+    if (+m[1] > 23 || +m[2] > 59) { return NaN; }
+    return Date.UTC(2000, 0, 1, +m[1], +m[2], 0) - 9 * 3600 * 1000;
+  }
+  return NaN;
+}
+
+function isHmOnly_(v) { return /^\d{1,2}:\d{2}$/.test(String(v == null ? '' : v).trim()); }
+
+/**
+ * 출근~퇴근 사이의 심야(深夜 22:00~05:00) 분 — 순수 함수.
+ *   · 자정 넘김·24시간 이상·낮밤 걸침·여러 날 근무 모두 그대로 센다.
+ *   · 'HH:MM' 두 값만 주면 자정 넘김으로 본다(퇴근이 출근보다 이르면 +24시간).
+ *   · 날짜 포함 값과 'HH:MM' 을 섞거나 퇴근이 출근보다 이르면(날짜 포함) 0 — 틀린 값을 만들지 않는다.
+ *   ※ 할증률(예: 25% 이상)은 회사·법 해석에 따라 달라 여기서 계산하지 않는다. '몇 분'만 센다.
+ */
+function nightMinutes_(inVal, outVal) {
+  var a = parseTimeMs_(inVal), b = parseTimeMs_(outVal);
+  if (!isFinite(a) || !isFinite(b)) { return 0; }
+  if (isHmOnly_(inVal) !== isHmOnly_(outVal)) { return 0; }
+  if (b <= a) {
+    if (isHmOnly_(inVal) && isHmOnly_(outVal)) { b += 86400000; }
+    else { return 0; }
+  }
+  var A = a + 9 * 3600 * 1000, B = b + 9 * 3600 * 1000;
+  var first = Math.floor(A / 86400000) - 1;
+  var last = Math.floor(B / 86400000) + 1;
+  if (last - first > 400) { last = first + 400; }
+  var startH = Number(CFG.NIGHT_START_HOUR == null ? 22 : CFG.NIGHT_START_HOUR);
+  var endH = Number(CFG.NIGHT_END_HOUR == null ? 5 : CFG.NIGHT_END_HOUR);
+  var total = 0;
+  for (var k = first; k <= last; k++) {
+    var s = k * 86400000 + startH * 3600000;
+    var e = k * 86400000 + (24 + endH) * 3600000;
+    var lo = Math.max(A, s), hi = Math.min(B, e);
+    if (hi > lo) { total += (hi - lo); }
+  }
+  return Math.round(total / 60000);
+}
+
+/** 打刻로그의 구분이 취소된 줄인가 ('출근(취소)' / '출근(取消)') — v1.7 */
+function isCanceledKind_(kind) {
+  var k = String(kind == null ? '' : kind).trim();
+  return k.indexOf('취소') >= 0 || k.indexOf('取消') >= 0;
+}
+
+/**
+ * 월별 마감표 자료 — 순수 함수 (v1.5 · v1.7 확장)
+ *   month      : 'YYYY-MM' (마감 기간이 끝나는 달)
+ *   workRows   : 근무집계 데이터 행 (A~I: 근무일,사번,이름,출근,퇴근,분,시간,연도,연월)
+ *   logRows    : 打刻로그 데이터 행 (A~D) — 5번째에 셀 메모가 있으면 함께 본다(오프라인 補記 표시용)
+ *   empList    : 직원 시트 ['사번','이름'] (표 순서는 명부 순서)
+ *   empId      : '' 이면 전원
+ *   closingDay : v1.7 — 0(말일) · 10 · 15 · 20 · 25 (기간만 바뀌고 계산 규칙은 같다)
+ * 반환: { month, closingDay, period, employees:[...], totals:{...} }
+ *   days[] = { date, in:'HH:MM', out:'HH:MM', minutes, hours, nightMinutes, nightHours, shifts, punches, note, issues }
+ *   note 는 사실만: 補記(オフライン) / 未退勤 / 退勤のみ / 複数回 / 打刻のみ / 翌日 / 長時間
+ *   v1.7: 기간이 두 달에 걸칠 수 있다(마감일 20일 → 전월 21일~당월 20일). 深夜(22:00~05:00) 분을 줄마다 센다.
+ */
+function buildMonthlyReport_(month, workRows, logRows, empList, empId, closingDay) {
   var want = parseMonth_(month);
-  var out = { month: want, employees: [], totals: { employees: 0, daysWorked: 0, closedDays: 0, minutes: 0, hours: 0, openDays: 0, offlineDays: 0, orphanDays: 0, longDays: 0, anomalyDays: 0 } };
-  if (!want) { return out; }
+  var cd = normalizeClosingDay_(closingDay);
+  var per = want ? closingPeriod_(want, cd) : null;
+  var out = {
+    month: want, closingDay: cd,
+    period: per ? { month: per.month, closingDay: per.closingDay, startDate: per.startDate, endDate: per.endDate,
+      label: periodLabelJa_(want, cd), name: closingNameJa_(cd), days: per.days.length } : null,
+    employees: [],
+    totals: { employees: 0, daysWorked: 0, closedDays: 0, minutes: 0, hours: 0,
+      nightMinutes: 0, nightHours: 0, nightDays: 0,
+      openDays: 0, offlineDays: 0, orphanDays: 0, longDays: 0, anomalyDays: 0 }
+  };
+  if (!want || !per) { return out; }
+  var inPeriod = function (date) { return !!date && date >= per.startDate && date <= per.endDate; };
   var wantEmp = String(empId == null ? '' : empId).trim();
 
   var order = [], map = {};
@@ -629,20 +789,21 @@ function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
 
   function dayOf(acc, date) {
     if (!acc.days[date]) {
-      acc.days[date] = { in: '', out: '', minutes: 0, shifts: 0, punches: 0, open: false, orphanOut: false, offline: false };
+      acc.days[date] = { in: '', out: '', minutes: 0, night: 0, shifts: 0, punches: 0, open: false, orphanOut: false, offline: false };
     }
     return acc.days[date];
   }
 
-  // 1) 근무집계 — 출근~퇴근 짝과 근무시간
+  // 1) 근무집계 — 출근~퇴근 짝과 근무시간·심야
   (workRows || []).forEach(function (r) {
     var row = r || [];
     var date = cellToJstString_(row[0]).slice(0, 10);
-    if (date.slice(0, 7) !== want) { return; }
+    if (!inPeriod(date)) { return; }
     var id = String(row[1] == null ? '' : row[1]).trim();
     if (!id) { return; }
     var acc = slot(id, String(row[2] == null ? '' : row[2]).trim());
     var d = dayOf(acc, date);
+    var inFull = cellToJstString_(row[3]), outFull = cellToJstString_(row[4]);
     var tin = hmOf_(row[3]), tout = hmOf_(row[4]);
     d.shifts++;
     if (tin) { d.in = (!d.in || tin < d.in) ? tin : d.in; }
@@ -651,13 +812,16 @@ function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
     if (tout && !tin) { d.orphanOut = true; }
     var min = durationTextToMinutes_(row[5]);
     if (min != null && min > 0) { d.minutes += min; }
+    var nn = nightMinutes_(inFull, outFull);                  // v1.7: 22:00~05:00
+    if (nn > 0) { d.night += nn; }
   });
 
-  // 2) 打刻로그 — 건수와 오프라인 補記 여부
+  // 2) 打刻로그 — 건수와 오프라인 補記 여부 (취소된 줄은 빼고 센다 · v1.7)
   (logRows || []).forEach(function (r) {
     var row = r || [];
     var date = cellToJstString_(row[0]).slice(0, 10);
-    if (date.slice(0, 7) !== want) { return; }
+    if (!inPeriod(date)) { return; }
+    if (isCanceledKind_(row[3])) { return; }
     var id = String(row[1] == null ? '' : row[1]).trim();
     if (!id) { return; }
     var acc = slot(id, String(row[2] == null ? '' : row[2]).trim());
@@ -675,7 +839,9 @@ function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
     // 기록이 하나도 없는 직원은 표에서 뺀다 — 단, 그 직원을 콕 집어 요청했으면 빈 표로라도 넣어 준다
     if (!dates.length && id !== wantEmp) { return; }
     var days = [];
-    var tot = { daysWorked: 0, closedDays: 0, minutes: 0, hours: 0, openDays: 0, offlineDays: 0, orphanDays: 0, longDays: 0, anomalyDays: 0 };
+    var tot = { daysWorked: 0, closedDays: 0, minutes: 0, hours: 0,
+      nightMinutes: 0, nightHours: 0, nightDays: 0,
+      openDays: 0, offlineDays: 0, orphanDays: 0, longDays: 0, anomalyDays: 0 };
     var longMin = Number(CFG.LONG_SHIFT_MIN || 720);
     dates.forEach(function (date) {
       var d = acc.days[date];
@@ -693,6 +859,8 @@ function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
         date: date, in: d.in, out: d.out,
         minutes: d.minutes,
         hours: Math.round(d.minutes / 60 * 100) / 100,
+        nightMinutes: d.night,
+        nightHours: Math.round(d.night / 60 * 100) / 100,
         shifts: d.shifts, punches: d.punches,
         note: notes.join(' / '),
         issues: issues
@@ -700,6 +868,7 @@ function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
       tot.daysWorked++;
       if (d.minutes > 0) { tot.closedDays++; }
       tot.minutes += d.minutes;
+      if (d.night > 0) { tot.nightMinutes += d.night; tot.nightDays++; }
       if (d.open) { tot.openDays++; }
       if (d.offline) { tot.offlineDays++; }
       if (d.orphanOut) { tot.orphanDays++; }
@@ -707,11 +876,14 @@ function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
       if (d.open || d.orphanOut || isLong) { tot.anomalyDays++; }
     });
     tot.hours = Math.round(tot.minutes / 60 * 100) / 100;
+    tot.nightHours = Math.round(tot.nightMinutes / 60 * 100) / 100;
     out.employees.push({ id: id, name: acc.name, days: days, totals: tot });
     out.totals.employees++;
     out.totals.daysWorked += tot.daysWorked;
     out.totals.closedDays += tot.closedDays;
     out.totals.minutes += tot.minutes;
+    out.totals.nightMinutes += tot.nightMinutes;
+    out.totals.nightDays += tot.nightDays;
     out.totals.openDays += tot.openDays;
     out.totals.offlineDays += tot.offlineDays;
     out.totals.orphanDays += tot.orphanDays;
@@ -719,6 +891,7 @@ function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
     out.totals.anomalyDays += tot.anomalyDays;
   });
   out.totals.hours = Math.round(out.totals.minutes / 60 * 100) / 100;
+  out.totals.nightHours = Math.round(out.totals.nightMinutes / 60 * 100) / 100;
   return out;
 }
 
@@ -922,8 +1095,9 @@ function handlePunch_(payload, ctx) {
     kind: kind
   };
   if (offline) { rec.offline = true; rec.sentJst = nowJst; }     // realCtx_ 의 appendLog_ 가 셀 메모로 남긴다
+  var logRow = 0;
   try {
-    if (ctx.appendLog_) { ctx.appendLog_(rec); }
+    if (ctx.appendLog_) { logRow = Number(ctx.appendLog_(rec)) || 0; }   // v1.7: 줄 번호 → logId
   } catch (eLog) {
     return fail_('SAVE_FAILED', '기록 저장에 실패했습니다. 관리자에게 알려 주세요.');
   }
@@ -967,6 +1141,8 @@ function handlePunch_(payload, ctx) {
     workDate: shiftDate_(timeJst), workMinutes: workMinutes, hours: hours,
     mailSent: mailSent, warnings: warnings,
     offline: offline, offlineReason: (offReq && !offline) ? String(off.reason || '') : '',
+    logId: logRow ? ('L' + logRow) : '', logRow: logRow,          // v1.7: 직전 타각 취소용
+    undoable: !!(logRow && !offline), undoWindowSec: Number(cfg.UNDO_WINDOW_SEC || 60),
     message: emp.name + ' ' + timeJst.slice(11, 16) + ' ' + kind
   };
 }
@@ -991,6 +1167,15 @@ function doPost(e) {
     } else if (action === 'correct') {
       // 쓰기 동작 — GET 으로는 받지 않는다. 키 검증은 correctApi_ 안에서 한다.
       out = withLock_(function () { return correctApi_(p); });
+    } else if (action === 'undoPunch') {
+      // v1.7: 직전 타각 취소 — 태블릿이 방금 찍은 打刻을 본인 토큰으로 되돌린다.
+      out = withLock_(function () { return undoPunchApi_(p); });
+    } else if (action === 'lockMonth') {
+      // v1.7: 월 마감 잠금(締め処理) — 관리자 키 필요
+      out = withLock_(function () { return lockMonthApi_(p); });
+    } else if (action === 'unlockMonth') {
+      // v1.7: 마감 잠금 해제 — 관리자 키 필요
+      out = withLock_(function () { return unlockMonthApi_(p); });
     } else {
       out = fail_('UNKNOWN_ACTION', '알 수 없는 요청입니다: ' + action);
     }
@@ -1126,10 +1311,11 @@ function todayApi_(p) {
 }
 
 /**
- * action=monthly : 한 달치 직원별 일자별 출근·퇴근·근무시간과 월 합계 (v1.5)
- *   ?action=monthly&key=ADMIN_KEY&month=2026-12[&empId=E001]
+ * action=monthly : 한 달치(마감 기간) 직원별 일자별 출근·퇴근·근무시간·심야와 월 합계 (v1.5 · v1.7)
+ *   ?action=monthly&key=ADMIN_KEY&month=2026-12[&empId=E001][&closingDay=20]
+ *   closingDay: 0(말일, 기본) · 10 · 15 · 20 · 25 — 기간이 두 달에 걸칠 수 있다(전월 21일~당월 20일)
  * admin.html '월별 마감표' 탭이 이 값으로 月次出勤簿(A4)를 그린다.
- * 읽기만 한다 — 시트를 바꾸지 않는다.
+ * 읽기만 한다 — 시트를 바꾸지 않는다. (잠금 여부도 함께 알려 준다)
  */
 function monthlyApi_(p) {
   var need = adminKey_();
@@ -1139,10 +1325,14 @@ function monthlyApi_(p) {
   var month = raw ? parseMonth_(raw) : formatJst_(new Date()).slice(0, 7);
   if (!month) { return fail_('BAD_MONTH', '연월은 2026-12 형식으로 넣어 주세요.'); }
   var empId = String((p && p.empId) || '').trim();
-  var rep = buildMonthlyReport_(month, readWorkRows_(), readLogRowsWithNotes_(5000), readEmployees_(ss_()), empId);
+  var cd = normalizeClosingDay_((p && p.closingDay) != null ? p.closingDay : CFG.DEFAULT_CLOSING_DAY);
+  var rep = buildMonthlyReport_(month, readWorkRows_(), readLogRowsWithNotes_(5000), readEmployees_(ss_()), empId, cd);
+  var lock = lockOfPeriod_(rep.month, rep.closingDay);
   return {
     ok: true, code: 'OK', version: CFG.VERSION,
-    month: rep.month, generatedJst: formatJst_(new Date()),
+    month: rep.month, closingDay: rep.closingDay, period: rep.period,
+    generatedJst: formatJst_(new Date()),
+    locked: !!lock, lockedAt: lock ? String(lock.lockedAt || '') : '',
     employees: rep.employees, totals: rep.totals
   };
 }
@@ -1176,6 +1366,15 @@ function correctApi_(p) {
 
   var plan = planCorrection_(readWorkRows_(), { empId: empId, kind: p && p.kind, time: p && p.time, name: emp.name });
   if (!plan.ok) { return fail_(plan.code, plan.message); }
+
+  // v1.7: 마감 확정(잠금)된 기간은 고칠 수 없다 — 해제하면 다시 고칠 수 있다
+  var lk = lockForDate_(plan.timeJst);
+  if (lk) {
+    return fail_('MONTH_LOCKED',
+      '마감 확정된 기간이라 보정할 수 없습니다. (' + periodLabelJa_(lk.month, lk.closingDay) + ')' +
+      ' — 관리자 화면에서 「마감 해제」를 한 뒤 보정하세요.',
+      { lockedPeriod: { month: lk.month, closingDay: lk.closingDay, startDate: lk.startDate, endDate: lk.endDate } });
+  }
 
   var sh = sheet_(CFG.SHEET_WORK);
   // readWorkRows_ 는 최근 20000줄부터 읽는다 — 그 시작 행을 더해야 실제 시트 행번호가 된다
@@ -1214,6 +1413,204 @@ function correctApi_(p) {
     warnings: warnings, message: (plan.name || emp.name) + ' ' + plan.timeJst + ' ' + plan.kind + ' 보정'
   };
 }
+
+/* ------------------------------------------------------------------
+ * v1.7 — 월 마감 잠금(締め処理)
+ *   마감을 확정한 기간의 날짜는 action=correct 로 고칠 수 없다(해제하면 다시 고칠 수 있다).
+ *   저장: 스크립트 속성  lock:<YYYY-MM>_<closingDay>  = {month,closingDay,startDate,endDate,lockedAt}
+ *          + lockIndex = 그 키들의 배열(목록을 읽기 위한 색인)
+ *   기간 키는 지윤 님이 말한 'YYYY-MM_closingDay' 규칙 그대로다.
+ * ------------------------------------------------------------------ */
+
+var LOCK_PREFIX_ = 'lock:';
+var LOCK_INDEX_KEY_ = 'lockIndex';
+
+/** '2026-12' + 20 → 'lock:2026-12_20' */
+function lockKeyOf_(month, closingDay) {
+  return LOCK_PREFIX_ + parseMonth_(month) + '_' + normalizeClosingDay_(closingDay);
+}
+
+/** 잠긴 기간들 — [{month, closingDay, startDate, endDate, lockedAt}] (읽기 실패는 빈 배열) */
+function listLocks_() {
+  var out = [];
+  try {
+    var sp = PropertiesService.getScriptProperties();
+    var keys = [];
+    try { keys = JSON.parse(String(sp.getProperty(LOCK_INDEX_KEY_) || '[]')) || []; } catch (eK) { keys = []; }
+    for (var i = 0; i < keys.length; i++) {
+      var raw = sp.getProperty(String(keys[i]));
+      if (!raw) { continue; }
+      try {
+        var o = JSON.parse(raw);
+        if (o && o.startDate && o.endDate) { out.push(o); }
+      } catch (eP) { /* 깨진 값은 건너뛴다 */ }
+    }
+  } catch (e) { out = []; }
+  return out;
+}
+
+/** 그 날짜가 잠긴 기간에 들어 있는가 → 기간 객체 또는 null. locks 를 주면 그것으로만 본다(순수 테스트용) */
+function lockForDate_(dateStr, locks) {
+  var d = String(dateStr == null ? '' : dateStr).trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) { return null; }
+  var list = locks || listLocks_();
+  for (var i = 0; i < list.length; i++) {
+    var o = list[i] || {};
+    if (o.startDate && o.endDate && o.startDate <= d && d <= o.endDate) { return o; }
+  }
+  return null;
+}
+
+/** 그 달·그 마감일의 잠금 기록 (정확히 같은 기간만) */
+function lockOfPeriod_(month, closingDay, locks) {
+  var m = parseMonth_(month);
+  if (!m) { return null; }
+  var cd = normalizeClosingDay_(closingDay);
+  var list = locks || listLocks_();
+  for (var i = 0; i < list.length; i++) {
+    var o = list[i] || {};
+    if (o.month === m && normalizeClosingDay_(o.closingDay) === cd) { return o; }
+  }
+  return null;
+}
+
+/** 기간을 잠근다 → 기록 객체 (저장 실패면 null) */
+function lockPeriod_(month, closingDay) {
+  var per = closingPeriod_(month, closingDay);
+  if (!per) { return null; }
+  var key = lockKeyOf_(per.month, per.closingDay);
+  var rec = {
+    month: per.month, closingDay: per.closingDay,
+    startDate: per.startDate, endDate: per.endDate,
+    lockedAt: formatJst_(new Date())
+  };
+  try {
+    var sp = PropertiesService.getScriptProperties();
+    sp.setProperty(key, JSON.stringify(rec));
+    var keys = [];
+    try { keys = JSON.parse(String(sp.getProperty(LOCK_INDEX_KEY_) || '[]')) || []; } catch (eK) { keys = []; }
+    if (keys.indexOf(key) < 0) { keys.push(key); }
+    sp.setProperty(LOCK_INDEX_KEY_, JSON.stringify(keys));
+  } catch (e) { return null; }
+  return rec;
+}
+
+/** 잠금을 해제한다 → 해제한 기간 (저장 실패면 null) */
+function unlockPeriod_(month, closingDay) {
+  var per = closingPeriod_(month, closingDay);
+  if (!per) { return null; }
+  var key = lockKeyOf_(per.month, per.closingDay);
+  try {
+    var sp = PropertiesService.getScriptProperties();
+    sp.deleteProperty(key);
+    var keys = [];
+    try { keys = JSON.parse(String(sp.getProperty(LOCK_INDEX_KEY_) || '[]')) || []; } catch (eK) { keys = []; }
+    var keep = keys.filter(function (k) { return String(k) !== key; });
+    sp.setProperty(LOCK_INDEX_KEY_, JSON.stringify(keep));
+  } catch (e) { return null; }
+  return { month: per.month, closingDay: per.closingDay, startDate: per.startDate, endDate: per.endDate };
+}
+
+/**
+ * action=lockMonth : 이 기간을 마감 확정으로 잠근다 (관리자 키 · POST)
+ *   body { action:'lockMonth', key, month:'2026-12', closingDay:20 }
+ */
+function lockMonthApi_(p) {
+  var need = adminKey_();
+  if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
+  if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
+  var month = parseMonth_((p && p.month) || '');
+  if (!month) { return fail_('BAD_MONTH', '연월은 2026-12 형식으로 넣어 주세요.'); }
+  var cd = normalizeClosingDay_(p && p.closingDay);
+  var rec = lockPeriod_(month, cd);
+  if (!rec) { return fail_('LOCK_FAILED', '마감 잠금을 저장하지 못했습니다.'); }
+  return {
+    ok: true, code: 'OK', version: CFG.VERSION, locked: true,
+    month: rec.month, closingDay: rec.closingDay, startDate: rec.startDate, endDate: rec.endDate,
+    lockedAt: rec.lockedAt, periodLabel: periodLabelJa_(rec.month, rec.closingDay),
+    message: periodLabelJa_(rec.month, rec.closingDay) + ' 마감 확정 — 이 기간은 보정이 잠깁니다.'
+  };
+}
+
+/**
+ * action=unlockMonth : 마감 잠금을 해제한다 (관리자 키 · POST) — 해제하면 다시 보정할 수 있다.
+ */
+function unlockMonthApi_(p) {
+  var need = adminKey_();
+  if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
+  if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
+  var month = parseMonth_((p && p.month) || '');
+  if (!month) { return fail_('BAD_MONTH', '연월은 2026-12 형식으로 넣어 주세요.'); }
+  var cd = normalizeClosingDay_(p && p.closingDay);
+  var rec = unlockPeriod_(month, cd);
+  if (!rec) { return fail_('LOCK_FAILED', '마감 잠금을 해제하지 못했습니다.'); }
+  return {
+    ok: true, code: 'OK', version: CFG.VERSION, locked: false,
+    month: rec.month, closingDay: rec.closingDay, startDate: rec.startDate, endDate: rec.endDate,
+    periodLabel: periodLabelJa_(rec.month, rec.closingDay),
+    message: periodLabelJa_(rec.month, rec.closingDay) + ' 마감 잠금을 해제했습니다.'
+  };
+}
+
+/**
+ * action=undoPunch : 직전 打刻 취소(誤打刻取消) — v1.7 (POST · 본인 QR 토큰)
+ *   body { action:'undoPunch', qr:'PKL:<토큰>'[, logId:'L42'][, memo] }
+ *   · 본인 토큰이 맞고, 그 打刻이 UNDO_WINDOW_SEC(기본 60초) 안이어야 한다.
+ *   · 打刻로그 줄은 지우지 않고 구분을 '출근(취소)' 로 바꾸고 D칸에 메모를 남긴다(기록 보존).
+ *   · 근무집계는 되돌린다 — 출근 취소=열린 줄 비우기, 퇴근 취소=퇴근·근무시간 비우기.
+ *     이미 다른 打刻이 붙은 줄은 건드리지 않는다(workRollback:'kept').
+ */
+function undoPunchApi_(p) {
+  var token = parseQrPayload_((p && (p.qr || p.token)) || '');
+  if (!token) { return fail_('BAD_QR', 'QR을 읽을 수 없습니다.'); }
+  var emp = null;
+  try { emp = employeeFromRows_(readEmployeeRows_(), token); } catch (eEmp) { emp = null; }
+  if (!emp) { return fail_('UNKNOWN_QR', '등록되지 않은 QR입니다.'); }
+
+  var target = null;
+  var logId = String((p && p.logId) || '').trim();
+  try {
+    if (/^L\d+$/.test(logId)) { target = readLogRow_(+logId.slice(1)); }
+    else { target = readLogRow_(lastLogRowNumber_()); }
+  } catch (eRead) { return fail_('SHEET_ERROR', '打刻로그를 읽지 못했습니다: ' + eRead); }
+  if (!target) { return fail_('NO_PUNCH', '취소할 打刻이 없습니다.'); }
+  if (String(target.id) !== String(emp.id)) { return fail_('FORBIDDEN', '다른 직원의 打刻은 취소할 수 없습니다.'); }
+  if (isCanceledKind_(target.kind)) { return fail_('ALREADY_CANCELED', '이미 취소된 打刻입니다.'); }
+
+  var tMs = parseJst_(target.timeJst);
+  var ageMs = isFinite(tMs) ? (Date.now() - tMs) : -1;
+  var windowSec = Number(CFG.UNDO_WINDOW_SEC || 60);
+  if (!(ageMs >= -60000 && ageMs <= windowSec * 1000)) {
+    return fail_('TOO_LATE', '취소할 수 있는 시간(' + windowSec + '초)이 지났습니다. 관리자 보정을 이용하세요.');
+  }
+
+  var kind = String(target.kind).trim();
+  var memo = String((p && (p.memo || p.reason)) || '').trim().slice(0, 60);
+  try {
+    var logSh = sheet_(CFG.SHEET_LOG);
+    logSh.getRange(target.row, 4).setValue(kind + '(취소)');
+    try {
+      logSh.getRange(target.row, 4).setNote('誤打刻取消 — ' + formatJst_(new Date()) + ' 취소' + (memo ? ' (' + memo + ')' : ''));
+    } catch (eNote) { /* 메모를 못 남겨도 구분은 바뀐다 */ }
+  } catch (eWrite) {
+    return fail_('SAVE_FAILED', '打刻로그를 고지지 못했습니다: ' + eWrite);
+  }
+
+  var rollback = 'none';
+  var warnings = [];
+  try { rollback = undoWork_(emp.id, kind, target.timeJst); }
+  catch (eWork) { rollback = 'none'; warnings.push('work: ' + eWork); }
+  if (rollback === 'kept') { warnings.push('그 줄에 다른 打刻이 붙어 있어 근무집계는 그대로 두었습니다.'); }
+
+  return {
+    ok: true, code: 'OK', canceled: true, version: CFG.VERSION,
+    logId: 'L' + target.row, logRow: target.row,
+    empId: emp.id, name: target.name || emp.name,
+    kind: kind, timeJst: target.timeJst, workRollback: rollback, warnings: warnings,
+    message: (target.name || emp.name) + ' ' + String(target.timeJst).slice(11, 16) + ' ' + kind + ' 취소'
+  };
+}
+
 
 /* ============================================================
  * 3. Apps Script 연결부 (시트·메일)
@@ -1280,30 +1677,97 @@ function readWorkRows_() {
   return sh.getRange(start, 1, last - start + 1, WORK_HEADER.length).getValues();
 }
 
-/** 그 직원의 가장 마지막 로그 (아래에서 위로) */
+/** 그 직원의 가장 마지막 로그 (아래에서 위로) — 취소된 줄은 건너뛴다(v1.7) */
 function lastPunchFor_(empId) {
   var rows = readLogTail_(400);
   var want = String(empId == null ? '' : empId).trim();
   for (var i = rows.length - 1; i >= 0; i--) {
     var r = rows[i] || [];
     if (String(r[1] == null ? '' : r[1]).trim() !== want) { continue; }
+    if (isCanceledKind_(r[3])) { continue; }
     var tstr = cellToJstString_(r[0]);
     return { ms: cellToMs_(r[0], tstr), timeStr: tstr, kind: String(r[3] == null ? '' : r[3]).trim() };
   }
   return null;
 }
 
-/** 打刻로그 1행 (v1.2: 4열 고정). v1.4: 오프라인 補記로 들어온 줄은 '일시' 칸에 셀 메모를 남긴다. */
+/** 打刻로그 마지막 줄 번호 (데이터가 없으면 0) */
+function lastLogRowNumber_() {
+  var sh = sheet_(CFG.SHEET_LOG);
+  var last = sh.getLastRow();
+  return last >= 2 ? last : 0;
+}
+
+/** 打刻로그 한 줄 읽기 → { row, timeJst, id, name, kind } | null */
+function readLogRow_(row) {
+  var rn = Number(row);
+  if (!(rn >= 2)) { return null; }
+  var sh = sheet_(CFG.SHEET_LOG);
+  if (rn > sh.getLastRow()) { return null; }
+  var v = sh.getRange(rn, 1, 1, LOG_HEADER.length).getValues()[0] || [];
+  return {
+    row: rn,
+    timeJst: cellToJstString_(v[0]),
+    id: String(v[1] == null ? '' : v[1]).trim(),
+    name: String(v[2] == null ? '' : v[2]).trim(),
+    kind: String(v[3] == null ? '' : v[3]).trim()
+  };
+}
+
+/**
+ * 직전 타각 취소의 근무집계 되돌리기 (v1.7) — 순수하게 시트만 본다.
+ *   출근 취소: 그 시각에 열린 줄을 통째로 비운다(퇴근이 이미 있으면 건드리지 않고 'kept').
+ *   퇴근 취소: 그 시각으로 마감된 줄의 퇴근·근무시간을 비워 다시 '근무 중'으로 되돌린다.
+ *              출근도 없던 줄(짝 없는 퇴근)이면 그 줄을 통째로 비운다.
+ * 반환: 'removed' | 'reopened' | 'kept' | 'none'
+ */
+function undoWork_(empId, kind, timeJst) {
+  var sh = sheet_(CFG.SHEET_WORK);
+  var last = sh.getLastRow();
+  if (last < 2) { return 'none'; }
+  var start = Math.max(2, last - 2000);
+  var vals = sh.getRange(start, 1, last - start + 1, WORK_HEADER.length).getValues();
+  var want = String(empId == null ? '' : empId).trim();
+  var t = String(timeJst == null ? '' : timeJst).trim();
+  var blank = [];
+  for (var b = 0; b < WORK_HEADER.length; b++) { blank.push(''); }
+  for (var i = vals.length - 1; i >= 0; i--) {
+    var r = vals[i] || [];
+    if (String(r[1] == null ? '' : r[1]).trim() !== want) { continue; }
+    var row = start + i;
+    var inStr = cellToJstString_(r[3]);
+    var outStr = cellToJstString_(r[4]);
+    if (kind === '출근' && inStr === t) {
+      if (outStr) { return 'kept'; }                 // 이미 퇴근까지 적힌 줄 — 손대지 않는다
+      sh.getRange(row, 1, 1, WORK_HEADER.length).setValues([blank]);
+      return 'removed';
+    }
+    if (kind === '퇴근' && outStr === t) {
+      if (!inStr) {
+        sh.getRange(row, 1, 1, WORK_HEADER.length).setValues([blank]);
+        return 'removed';
+      }
+      sh.getRange(row, 5, 1, 3).setValues([['', '', '']]);
+      return 'reopened';
+    }
+  }
+  return 'none';
+}
+
+/** 打刻로그 1행 (v1.2: 4열 고정). v1.4: 오프라인 補記로 들어온 줄은 '일시' 칸에 셀 메모를 남긴다.
+ *  v1.7: 쓴 줄 번호를 돌려준다(태블릿의 직전 타각 취소용 logId). */
 function appendLog_(rec) {
   var sh = sheet_(CFG.SHEET_LOG);
   sh.appendRow([rec.timeJst, rec.id, rec.name, rec.kind]);
+  var row = sh.getLastRow();
   if (rec && rec.offline) {
     try {
-      sh.getRange(sh.getLastRow(), 1).setNote(
+      sh.getRange(row, 1).setNote(
         '오프라인 補記 — 태블릿이 적어 둔 시각입니다. 서버 수신 ' + String(rec.sentJst || formatJst_(new Date()))
       );
     } catch (eNote) { /* 메모를 못 남겨도 기록 자체는 그대로 */ }
   }
+  return row;
 }
 
 /** 근무집계: 출근 줄 열기 (v1.3: 연도·연월도 함께 적는다) */
@@ -1851,7 +2315,10 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
-  t('설정: 버전 1.6.0', CFG.VERSION === '1.6.0');
+  t('설정: 버전 1.7.0', CFG.VERSION === '1.7.0');
+  t('설정: 직전 타각 취소 창 60초', CFG.UNDO_WINDOW_SEC === 60);
+  t('설정: 심야 22:00~05:00', CFG.NIGHT_START_HOUR === 22 && CFG.NIGHT_END_HOUR === 5);
+  t('설정: 마감일 기본 말일(0)', CFG.DEFAULT_CLOSING_DAY === 0);
   t('설정: 장시간 기준 12시간(720분)', CFG.LONG_SHIFT_MIN === 720);
   t('설정: 미퇴근 알림 주소 자리 있음', CFG.ALERT_TO === '' && typeof alertTo_ === 'function');
   t('설정: 오프라인 補記 허용 창(3일·10분)', CFG.OFFLINE_MAX_AGE_MIN === 4320 && CFG.OFFLINE_FUTURE_MIN === 10);
@@ -2042,8 +2509,41 @@ function selfTest() {
     planCorrection_(cRows, { empId: 'E001', kind: '점심', time: '2026-12-15 09:00' }).ok === false &&
     planCorrection_(cRows, { empId: 'E001', kind: '출근', time: '12/15' }).ok === false);
 
-  var oList = openShiftsOf_(cRows, '2026-12-15');
-  t('v1.6 미퇴근: 출근만 있는 줄만 모음', oList.length === 1 && oList[0].id === 'E001' &&
+  // --- v1.7: 마감일(締め日) ---
+  t('v1.7 마감일: 허용값만 통과(그 밖은 말일)', normalizeClosingDay_('20') === 20 && normalizeClosingDay_(25) === 25 &&
+    normalizeClosingDay_('5') === 0 && normalizeClosingDay_('') === 0 && normalizeClosingDay_(null) === 0);
+  var cpEnd = closingPeriod_('2026-12', 0);
+  t('v1.7 마감일: 말일은 1일~말일', !!cpEnd && cpEnd.startDate === '2026-12-01' && cpEnd.endDate === '2026-12-31' && cpEnd.days.length === 31);
+  var cp20 = closingPeriod_('2026-12', 20);
+  t('v1.7 마감일: 20일은 전월21~당월20', !!cp20 && cp20.startDate === '2026-11-21' && cp20.endDate === '2026-12-20' && cp20.days.length === 30);
+  t('v1.7 마감일: 해를 넘기는 1월 20일 마감', closingPeriod_('2026-01', 20).startDate === '2025-12-21');
+  var cpFeb = closingPeriod_('2028-02', 25);
+  t('v1.7 마감일: 윤년 2월도 그대로', !!cpFeb && cpFeb.endDate === '2028-02-25' && cpFeb.startDate === '2028-01-26' && cpFeb.days.length === 31);
+  t('v1.7 마감일: 잘못된 연월은 null', closingPeriod_('2026-13', 20) === null && closingPeriod_('12', 20) === null);
+  t('v1.7 마감일: 対象期間 문자열', periodLabelJa_('2026-12', 20) === '2026年11月21日～2026年12月20日');
+  t('v1.7 마감일: 기간 이름', closingNameJa_(0) === '末日' && closingNameJa_(20) === '20日締め');
+
+  // --- v1.7: 심야(22:00~05:00) ---
+  t('v1.7 심야: 22:00~05:00 = 420분', nightMinutes_('2026-12-15 22:00', '2026-12-16 05:00') === 420);
+  t('v1.7 심야: 낮 근무는 0분', nightMinutes_('2026-12-15 09:00', '2026-12-15 17:30') === 0);
+  t('v1.7 심야: 21:00~23:00 = 60분', nightMinutes_('2026-12-15 21:00', '2026-12-15 23:00') === 60);
+  t('v1.7 심야: 23:00~01:00 = 120분', nightMinutes_('2026-12-15 23:00', '2026-12-16 01:00') === 120);
+  t('v1.7 심야: 05:00 정각에 끝나면 그날은 0분', nightMinutes_('2026-12-15 23:00', '2026-12-16 05:00') === 360);
+  t('v1.7 심야: 24시간 근무는 420분', nightMinutes_('2026-12-15 22:00', '2026-12-16 22:00') === 420);
+  t('v1.7 심야: 30시간 넘게 걸쳐도 그대로(2회 = 660분)', nightMinutes_('2026-12-15 20:00', '2026-12-17 02:00') === 660);
+  t('v1.7 심야: HH:MM 만 줘도 자정 넘김으로 본다', nightMinutes_('22:00', '06:00') === 420 && nightMinutes_('09:00', '17:30') === 0);
+  t('v1.7 심야: 형식 오류·섮인 형식은 0', nightMinutes_('', '2026-12-15 09:00') === 0 &&
+    nightMinutes_('22:00', '2026-12-16 06:00') === 0);
+  t('v1.7 취소 구분 판별', isCanceledKind_('출근(취소)') === true && isCanceledKind_('퇴근(取消)') === true &&
+    isCanceledKind_('출근') === false && isCanceledKind_('') === false);
+  t('v1.7 잠금 기간 조회(순수)', (function () {
+    var locks = [{ month: '2026-12', closingDay: 20, startDate: '2026-11-21', endDate: '2026-12-20' }];
+    return !!lockForDate_('2026-11-21', locks) && !!lockForDate_('2026-12-20', locks) &&
+      lockForDate_('2026-12-21', locks) === null && lockForDate_('2026-11-20', locks) === null &&
+      lockForDate_('', locks) === null;
+  })());
+
+  var oList = openShiftsOf_(cRows, '2026-12-15');  t('v1.6 미퇴근: 출근만 있는 줄만 모음', oList.length === 1 && oList[0].id === 'E001' &&
     oList[0].firstIn === '2026-12-15 09:00', JSON.stringify(oList));
   t('v1.6 미퇴근: 날짜가 다르면 빈 목록', openShiftsOf_(cRows, '2026-12-16').length === 0 &&
     openShiftsOf_(cRows, '').length === 0);

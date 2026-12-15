@@ -8,10 +8,13 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>QR 打刻 / QR 출퇴근</title>
 <!--
-  index.html — 태블릿 키오스크 화면  v1.6.0
+  index.html — 태블릿 키오스크 화면  v1.7.0
   · 서버: Code.gs (Google Apps Script) — 설정 화면에서 /exec URL 입력
   · 라이브러리: lib/qr-tc-core.js (공통 로직), lib/jsQR.js (QR 인식, 오프라인 동작)
   · 앱 설치 불필요. 브라우저 전체화면(키오스크)으로 띄워 쓴다.
+  · v1.7.0: 직전 타각 취소(誤打刻取消) — 打刻 직후 결과 화면에 30초 동안 [방금 타각 취소] 버튼.
+      누르면 서버 action=undoPunch 가 그 打刻을 되돌린다(본인 토큰 + 60초 이내만).
+      화면 아무 데나 터치하면 곧바로 대기화면으로 돌아가 다음 사람이 쓸 수 있다.
   · v1.1.0: 직원 PIN 입력 화면과 스냅숏 사진 촬영을 없앴다. QR을 비추면 바로 打刻.
   · v1.6.0: 打刻 효과음 — 오디오 파일 없이 Web Audio 로 만든다.
       출근=2음 상행, 퇴근=2음 하행, 오프라인 저장=부드러운 2음, 오류=낮은 2음.
@@ -109,6 +112,9 @@
   .res-time{font-size:22vmin;font-weight:700;font-variant-numeric:tabular-nums;line-height:1;}
   .res-note{font-size:3.4vmin;color:var(--dim);text-align:center;max-width:80vw;}
   .res-note.small{font-size:2.9vmin;line-height:1.5;}
+  #btn-undo{font-size:3.4vmin;font-weight:700;padding:2.2vmin 4.4vmin;border-radius:1.6vmin;
+    background:#2b2410;border:0.4vmin dashed #a5822a;color:#ffd28a;margin-top:1vmin;}
+  #btn-undo:active{background:#3a3014;}
   .res-actions{display:flex;gap:2vmin;margin-top:2vmin;}
   .res-actions button{background:#1a2438;border:0.3vmin solid var(--line);color:#dbe4f0;font-size:3.6vmin;padding:2.4vmin 4vmin;border-radius:1.6vmin;}
   .bar{width:min(60vmin,70vw);height:.8vmin;background:#1d2942;border-radius:99px;overflow:hidden;}
@@ -200,6 +206,7 @@
     <div class="res-name" id="r-name"></div>
     <div class="res-time" id="r-time"></div>
     <div class="res-note" id="r-note"></div>
+    <button id="btn-undo" class="hidden"></button>
     <div class="res-actions hidden" id="r-actions">
       <button id="btn-retry"></button>
       <button id="btn-close"></button>
@@ -262,7 +269,7 @@
   </div>
 </div>
 
-<script src="lib/qr-tc-core.js?v=1.6.0"></script>
+<script src="lib/qr-tc-core.js?v=1.7.0"></script>
 <script src="lib/jsQR.js"></script>
 <script>
 (function () {
@@ -280,6 +287,12 @@
       busy: '記録中…',
       kindIn: '出勤',
       kindOut: '退勤',
+      undoBtn: '直前の打刻を取り消す（誤打刻取消）',
+      undoSec: '残り {n}秒',
+      undoDoneTitle: '取り消し済み',
+      undoDone: '{k} {t} の打刻を取り消しました',
+      undoKept: '（勤務集計に他の打刻が付いているため、そちらは残しました）',
+      undoFail: '取り消せませんでした：{m}',
       dupTitle: 'すでに記録済み',
       dupNote: '{t} に記録されています。',
       errTitle: 'エラー',
@@ -353,6 +366,12 @@
       busy: '기록 중…',
       kindIn: '출근',
       kindOut: '퇴근',
+      undoBtn: '방금 타각 취소 (誤打刻取消)',
+      undoSec: '남은 {n}초',
+      undoDoneTitle: '취소됨',
+      undoDone: '{k} {t} 타각을 취소했습니다',
+      undoKept: ' (근무집계에 다른 타각이 붙어 있어 그쪽은 그대로 두었습니다)',
+      undoFail: '취소하지 못했습니다: {m}',
       dupTitle: '이미 기록됨',
       dupNote: '{t} 에 기록되어 있습니다.',
       errTitle: '오류',
@@ -424,6 +443,7 @@
   var DEFAULT_PW = '0000';
   var IDLE_TIMEOUT_MS = 90000;     // 스캔 화면 자동 복귀
   var RESULT_MS = 3000;            // 결과 화면 유지
+  var UNDO_MS = 30000;             // v1.7: [방금 타각 취소] 버튼을 보여 주는 시간 (서버 허용은 60초)
   var CAM_TIMEOUT_MS = 12000;      // 카메라가 이 시간 안에 안 붙으면 안내
   var FETCH_TIMEOUT_MS = 15000;    // 요청이 이보다 오래 걸리면 포기하고 큐로 넘긴다
   var FLUSH_INTERVAL_MS = 30000;   // 미전송 큐 재전송 주기
@@ -448,6 +468,8 @@
     retryMode: 'scan',
     scanMode: 'punch',      // 'punch' | 'setup' (설정 QR 읽기)
     pendingSetup: null,     // 설정 링크(?cfg=)로 받은 설정 — 관리 비밀번호 뒤에 적용
+    undo: null,             // v1.7: { logId, token, until, timer, busy } — 직전 타각 취소 창
+    lastToken: '',          // v1.7: 방금 찍은 QR 토큰 (취소 요청에 함께 보낸다)
     sound: true,            // v1.6: 打刻 효과음 (기본 켜짐)
     company: '',            // v1.6: 설정 QR로 받은 회사명·거점 (대기화면 표시)
     location: '',
@@ -491,7 +513,7 @@
     S.screen = name;
     SCREENS.forEach(function (id) { $(id).classList.toggle('on', id === 'scr-' + name); });
     if (name !== 'scan') { stopCamera(); stopCamWatch(); }
-    if (name !== 'result') { clearTimeout(S.resultTimer); }
+    if (name !== 'result') { clearTimeout(S.resultTimer); clearUndo(); }
     if (name !== 'idle') { clearTimeout(S.idleTimer); }
     document.documentElement.lang = S.lang === 'ko' ? 'ko' : 'ja';
   }
@@ -907,6 +929,7 @@
    * ============================================================ */
   function sendPunch(token) {
     if (!/^https?:\/\//.test(S.url)) { S.posting = false; showError(T('noUrl')); return; }
+    S.lastToken = token;                                   // v1.7: 취소 요청에 쓸 토큰
     var atJst = QRTC.formatJstDateTime(new Date());       // 기기 시계 기준 JST (큐에만 쓰는 값)
 
     // 통신 자체가 없으면 시도하지 않고 바로 큐에 (빠르고, 유실 없음)
@@ -960,6 +983,90 @@
   }
 
   /* ============================================================
+   * v1.7 — 직전 타각 취소(誤打刻取消)
+   *   정상 打刻 직후 30초 동안 결과 화면에 버튼을 띄운다.
+   *   서버(action=undoPunch)는 본인 토큰이 맞고 그 打刻이 60초 안일 때만 취소한다.
+   *   (화면의 30초는 실수 방지용 안내이고, 실제 판단은 서버가 한다)
+   * ============================================================ */
+  function clearUndo() {
+    if (S.undo && S.undo.timer) { clearInterval(S.undo.timer); }
+    S.undo = null;
+    if ($('btn-undo')) { $('btn-undo').classList.add('hidden'); }
+  }
+
+  function undoLeftSec() {
+    if (!S.undo) { return 0; }
+    return Math.max(0, Math.ceil((S.undo.until - Date.now()) / 1000));
+  }
+
+  function paintUndo() {
+    var el = $('btn-undo');
+    if (!el) { return; }
+    if (!S.undo) { el.classList.add('hidden'); return; }
+    var left = undoLeftSec();
+    el.classList.remove('hidden');
+    el.textContent = T('undoBtn') + ' · ' + T('undoSec', { n: left });
+    if (left <= 0) { clearUndo(); }
+  }
+
+  /** 성공 결과에 취소 버튼을 붙인다. 붙였으면 true (결과 화면을 그만큼 오래 보여 준다) */
+  function startUndo(res, token) {
+    clearUndo();
+    if (!res || !res.undoable || !res.logId || !token) { return false; }
+    S.undo = { logId: String(res.logId), token: token, until: Date.now() + UNDO_MS, timer: 0, busy: false };
+    paintUndo();
+    S.undo.timer = setInterval(paintUndo, 250);
+    return true;
+  }
+
+  /** 버튼을 눌렀을 때 — 서버에 취소를 요청하고, 결과를 화면에 보여 준다 */
+  function doUndo() {
+    if (!S.undo || S.undo.busy || S.posting) { return; }
+    var u = S.undo;
+    u.busy = true;
+    setBusy(true);
+    apiPost({ action: 'undoPunch', qr: QRTC.makeQrPayload(u.token), logId: u.logId })
+      .then(function (res) {
+        setBusy(false);
+        if (!res || !res.ok) {
+          if (S.undo) { S.undo.busy = false; }
+          var m = (res && (res.message || res.code)) || '?';
+          showToast(T('undoFail', { m: m }));
+          playSound('error');
+          return;
+        }
+        showUndone(res);
+      }).catch(function (e) {
+        setBusy(false);
+        if (S.undo) { S.undo.busy = false; }
+        showToast(T('undoFail', { m: (e && e.message) ? e.message : String(e) }));
+        playSound('error');
+      });
+  }
+
+  function kindText(kind) {
+    return String(kind) === '퇴근' ? T('kindOut') : T('kindIn');
+  }
+
+  function showUndone(res) {
+    clearUndo();
+    var t = String((res && res.timeJst) || '').slice(11, 16);
+    $('scr-result').className = 'screen on off';
+    $('r-kind').textContent = T('undoDoneTitle');
+    $('r-name').textContent = (res && res.name ? res.name : '') + (res && res.name && S.lang === 'ko' ? ' 님' : (res && res.name ? ' さん' : ''));
+    $('r-time').textContent = t;
+    $('r-note').className = 'res-note small';
+    $('r-note').textContent = T('undoDone', { k: kindText(res && res.kind), t: t }) +
+      (res && res.workRollback === 'kept' ? T('undoKept') : '');
+    $('r-actions').classList.add('hidden');
+    $('r-bar').classList.add('hidden');
+    S.retryMode = 'scan';
+    show('result');
+    playSound('offline');
+    scheduleIdle(4000);
+  }
+
+  /* ============================================================
    * 결과 화면
    * ============================================================ */
   function clearResultTimer() { clearTimeout(S.resultTimer); }
@@ -991,13 +1098,17 @@
     $('r-actions').classList.add('hidden');
     $('r-bar').classList.remove('hidden');
     S.retryMode = 'scan';
-    restartBar();
+    // v1.7: 직전 타각 취소 — 붙였으면 그 시간(30초)만큼 결과 화면을 유지한다
+    var hasUndo = startUndo(res, S.lastToken);
+    var holdMs = hasUndo ? UNDO_MS : RESULT_MS;
+    restartBar(holdMs);
     show('result');
     playSound(kind === 'in' ? 'in' : 'out');
-    scheduleIdle(RESULT_MS);
+    scheduleIdle(holdMs);
   }
 
   function showDuplicate(res) {
+    clearUndo();
     $('scr-result').className = 'screen on dup';
     $('r-kind').textContent = T('dupTitle');
     $('r-name').textContent = (res.name || '') + (S.lang === 'ko' ? ' 님' : ' さん');
@@ -1015,6 +1126,7 @@
 
   /** 통신이 안 될 때 — 찍은 시각을 기기에 남겨 두고 그 사실을 분명히 알린다 */
   function showOfflineSaved(atJst, hideRetry) {
+    clearUndo();
     $('scr-result').className = 'screen on off';
     $('r-kind').textContent = T('offlineTitle');
     $('r-name').textContent = '';
@@ -1031,6 +1143,7 @@
   }
 
   function showError(msg, retryable) {
+    clearUndo();
     $('scr-result').className = 'screen on err';
     $('r-kind').textContent = T('errTitle');
     $('r-name').textContent = '';
@@ -1046,14 +1159,14 @@
     scheduleIdle(retryable ? 20000 : 6000);
   }
 
-  function restartBar() {
+  function restartBar(ms) {
     var bar = $('r-bar');
     bar.classList.remove('hidden');
     var i = bar.querySelector('i');
     if (!i) { i = document.createElement('i'); bar.appendChild(i); }
     i.style.animation = 'none';
     void i.offsetWidth;
-    i.style.animation = 'shrink ' + (RESULT_MS / 1000) + 's linear forwards';
+    i.style.animation = 'shrink ' + ((ms || RESULT_MS) / 1000) + 's linear forwards';
   }
 
   /* ============================================================
@@ -1444,6 +1557,12 @@
       else { beginScan(); }
     });
     $('btn-close').addEventListener('click', function () { show('idle'); });
+    $('btn-undo').addEventListener('click', function (ev) { ev.stopPropagation(); doUndo(); });
+    // 취소 버튼이 떠 있는 동안 화면 아무 데나 누르면 곧바로 대기화면 — 다음 사람이 기다리지 않게
+    $('scr-result').addEventListener('click', function (ev) {
+      if (ev.target && ev.target.id === 'btn-undo') { return; }
+      if (S.undo && S.screen === 'result') { show('idle'); }
+    });
     $('gate-ok').addEventListener('click', gateOk);
     $('gate-cancel').addEventListener('click', closeGate);
     $('gate-input').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { gateOk(); } });

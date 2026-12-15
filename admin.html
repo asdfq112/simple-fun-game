@@ -5,10 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QR 출퇴근 — 관리자 (직원 등록 · QR 발급 · 인쇄)</title>
 <!--
-  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.6.0
+  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.7.0
   · 이 페이지는 회사 PC에서만 열고, 직원에게 배포하지 않는다.
   · 명부와 토큰은 이 브라우저의 localStorage에만 저장된다. (서버로 보내지 않음)
   · 라이브러리: lib/qrcode-generator.js (QR 생성, 오프라인), lib/qr-tc-core.js (공통 로직)
+  · v1.7.0: 급여 마감일(締め日) · 심야(深夜) 시간 · 월 마감 잠금(締め処理).
+      1) 설정·월별 마감표에 마감일 선택(말일/10/15/20/25) — 기간이 두 달에 걸칠 수 있다.
+         인쇄 헤더와 CSV에 対象期間·締め日을 적는다.
+      2) 일자별 深夜(22:00~05:00) 열과 総深夜時間 — 할증률은 계산하지 않는다(분만).
+      3) [이 달 마감 확정 / 마감 해제] — 잠긴 기간은 [보정]이 막힌다(해제 후 가능). 잠금 배지 표시.
   · v1.6.0: 퇴근 누락·이상 기록 확인과 보정, 마감표 CSV, 회사명·거점.
       1) 오늘 현황·월별 마감표에 이상 기록(未退勤·退勤のみ·長時間) 배지와 '이상만' 필터.
       2) [보정] 버튼 → 구분(출근/퇴근)·시각·이유를 넣으면 서버 action=correct 가 근무집계를 고치고
@@ -142,7 +147,7 @@
 <header>
   <h1>QR 출퇴근 — 관리자</h1>
   <span class="muted" id="hdr-sub"></span>
-  <span class="muted" style="font-size:12px;opacity:.75" id="ver-chip">v1.6.0 · 打刻はQRのみ</span>
+  <span class="muted" style="font-size:12px;opacity:.75" id="ver-chip">v1.7.0 · 打刻はQRのみ</span>
   <span class="sp"></span>
   <button class="btn primary" id="btn-print">인쇄 / PDF 저장</button>
 </header>
@@ -237,6 +242,13 @@
       <h2>월별 마감표 <span class="muted">月次出勤簿 · A4 PDF/인쇄</span></h2>
       <div class="row" style="margin-bottom:10px">
         <label class="row muted" style="gap:6px">연월 <input type="month" id="m-month" style="width:170px"></label>
+        <label class="row muted" style="gap:6px">마감일 <select id="m-closing" style="width:150px">
+          <option value="0">말일 (末日)</option>
+          <option value="10">10일 마감</option>
+          <option value="15">15일 마감</option>
+          <option value="20">20일 마감</option>
+          <option value="25">25일 마감</option>
+        </select></label>
         <label class="row muted" style="gap:6px">직원 <select id="m-emp" style="width:190px"><option value="">전체</option></select></label>
         <label class="row muted" style="gap:6px">보기 <select id="m-filter" style="width:120px"><option value="">전체</option><option value="issue">이상만</option></select></label>
         <button class="btn primary" id="btn-monthly">불러오기</button>
@@ -244,9 +256,17 @@
         <button class="btn" id="btn-print-monthly">인쇄 / PDF 저장</button>
         <span class="muted" id="monthly-msg"></span>
       </div>
+      <div class="row" id="monthly-period" style="margin-bottom:8px"></div>
       <div class="row" id="monthly-summary"></div>
+      <div class="row" id="monthly-lock" style="margin-top:10px">
+        <button class="btn small" id="btn-lock-month">이 달 마감 확정 (締め処理)</button>
+        <button class="btn small" id="btn-unlock-month">마감 해제</button>
+        <span class="muted" id="m-lock-badge"></span>
+      </div>
       <p class="note" style="margin-top:10px">
-        서버의 <code>action=monthly</code>(Code.gs v1.6.0 이상)가 <b>근무집계</b>·<b>打刻로그</b>를 읽어 만듭니다
+        <b>深夜</b>은 22:00~다음날 05:00 구간의 분(기록된 시각 그대로)이고, 할증률은 이 프로그램이 정하지 않습니다.
+        <b>마감 확정</b>을 누르면 그 기간이 잠겨 <b>[보정]</b>이 막힙니다(해제하면 다시 보정할 수 있습니다).
+        서버의 <code>action=monthly</code>(Code.gs v1.7.0 이상)가 <b>근무집계</b>·<b>打刻로그</b>를 읽어 만듭니다
         (읽기만 하며, 설정 탭의 <b>관리자 키</b>가 필요). <b>휴게시간·잔업·유급 같은 회사 규정은 계산하지 않습니다</b> —
         기록된 출근·퇴근·근무시간과 사실(未退勤·補記 등)만 적습니다. 평일/토·일·공휴일은 색과 「祝」로 구분합니다.
         브라우저 인쇄 대화상자에서 「PDF로 저장」을 고르면 파일로도 남습니다(여백 없음·배율 100%).
@@ -329,6 +349,23 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       <p class="note">
         여기 저장한 값은 이 브라우저(localStorage)에만 남고, <b>월별 마감표 위쪽</b>과 <b>CSV 첫줄</b>에 그대로 들어갑니다.
         태블릿 대기화면에도 보이게 하려면 아래 <b>[설정 QR 만들기]</b>에 함께 넣습니다(QR에 선택 포함).
+      </p>
+    </div>
+    <div class="card">
+      <h2>급여 마감일 (締め日) <span class="muted">월별 마감표·CSV의 기간</span></h2>
+      <div class="grid">
+        <label class="f">마감일 <select id="s-closing">
+          <option value="0">말일 (末日) — 1일~말일</option>
+          <option value="10">10일 마감 — 전월 11일~당월 10일</option>
+          <option value="15">15일 마감 — 전월 16일~당월 15일</option>
+          <option value="20">20일 마감 — 전월 21일~당월 20일</option>
+          <option value="25">25일 마감 — 전월 26일~당월 25일</option>
+        </select></label>
+      </div>
+      <p class="note">
+        급여를 끊는 날입니다. 여기서 고른 값이 <b>월별 마감표</b>·<b>CSV</b>·<b>인쇄 対象期間</b>에 그대로 쓰입니다.
+        기간은 <b>마감일이 든 달</b> 기준이라, 마감일 20일이면 <b>전월 21일 ~ 당월 20일</b>이 「2026-12분」입니다.
+        월별 마감표 탭의 마감일과 같은 값이며, 이 브라우저에만 저장됩니다.
       </p>
     </div>
     <div class="card">
@@ -415,17 +452,18 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <div id="print-root"></div>
 </main>
 
-<script src="lib/qr-tc-core.js?v=1.6.0"></script>
+<script src="lib/qr-tc-core.js?v=1.7.0"></script>
 <script src="lib/qrcode-generator.js"></script>
 <script>
 (function () {
   'use strict';
-  var APP_VERSION = '1.6.0';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
-  var LSK = { roster: 'qrtc.roster', url: 'qrtc.url', key: 'qrtc.key', company: 'qrtc.company', location: 'qrtc.location' };
+  var APP_VERSION = '1.7.0';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
+  var LSK = { roster: 'qrtc.roster', url: 'qrtc.url', key: 'qrtc.key', company: 'qrtc.company', location: 'qrtc.location', closingDay: 'qrtc.closingDay' };
   var roster = [];
   var editingId = null;
   var showPin = false;
   var org = { company: '', location: '' };   // v1.6: 마감표·CSV·설정 QR에 쓰는 회사명·거점
+  var closingDay = 0;                        // v1.7: 급여 마감일 — 0=말일, 10/15/20/25
   var todayData = null;
   var fixCtx = null;                         // v1.6: 보정 창에서 고치는 중인 대상
 
@@ -444,6 +482,30 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     org.location = String(localStorage.getItem(LSK.location) || '').trim();
     if ($('s-company')) { $('s-company').value = org.company; }
     if ($('s-location')) { $('s-location').value = org.location; }
+    closingDay = QRTC.normalizeClosingDay(localStorage.getItem(LSK.closingDay));
+    renderClosingSelects();
+  }
+
+  /** v1.7: 마감일 — 설정 탭과 월별 마감표 탭의 select 를 같은 값으로 맞춘다 */
+  function renderClosingSelects() {
+    if ($('m-closing')) { $('m-closing').value = String(closingDay); }
+    if ($('s-closing')) { $('s-closing').value = String(closingDay); }
+  }
+
+  /** v1.7: 마감일 저장 (월별 마감표를 이미 불러왔으면 그 기간으로 다시 그린다) */
+  function setClosingDay(v, refresh) {
+    closingDay = QRTC.normalizeClosingDay(v);
+    try { localStorage.setItem(LSK.closingDay, String(closingDay)); } catch (e) {}
+    renderClosingSelects();
+    if (refresh && monthlyData) { loadMonthly(); }
+  }
+
+  /** 지금 화면이 쓰는 마감일 */
+  function currentClosingDay() {
+    if ($('m-closing') && $('m-closing').value != null && $('m-closing').value !== '') {
+      return QRTC.normalizeClosingDay($('m-closing').value);
+    }
+    return closingDay;
   }
 
   /** v1.6: 회사명·거점 저장 — 마감표·CSV·설정 QR에 바로 반영 */
@@ -871,8 +933,10 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     var month = String($('m-month').value || '').trim();
     if (!/^\d{4}-\d{2}$/.test(month)) { month = QRTC.currentMonthJst(); $('m-month').value = month; }
     var empId = String($('m-emp').value || '').trim();
+    var cd = currentClosingDay();
     msg('monthly-msg', '불러오는 중…');
     apiGet('action=monthly&key=' + encodeURIComponent(key) + '&month=' + encodeURIComponent(month) +
+      '&closingDay=' + cd +
       (empId ? '&empId=' + encodeURIComponent(empId) : '') + '&t=' + Date.now())
       .then(function (j) {
         checkServerVersion(j);
@@ -889,15 +953,26 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     var all = (j && j.employees) || [];
     var t = (j && j.totals) || {};
     var an = QRTC.reportAnomalies(all);
+    var cd = QRTC.normalizeClosingDay(j && j.closingDay != null ? j.closingDay : currentClosingDay());
+    var label = (j && j.period && j.period.label) || QRTC.periodLabelJa(j && j.month, cd);
+    // v1.7: 기간(対象期間)과 마감일을 위에 분명히 — 기간이 두 달에 걸칠 수 있다
+    if ($('monthly-period')) {
+      $('monthly-period').innerHTML =
+        '<span class="pill">対象期間 ' + esc(label || '') + '</span>' +
+        '<span class="pill">' + esc(QRTC.closingNameJa(cd)) + '</span>' +
+        '<span class="muted">' + esc(QRTC.closingNameKo(cd)) + '</span>';
+    }
     $('monthly-summary').innerHTML =
-      '<span class="pill">' + esc(j.month || '') + '</span>' +
+      '<span class="pill">' + esc((j && j.month) || '') + '分</span>' +
       '<span class="pill">' + (t.employees || 0) + '명</span>' +
       '<span class="pill">근무일 ' + (t.closedDays || 0) + '일</span>' +
       '<span class="pill">총 근무 ' + (QRTC.durationJa(t.minutes) || '0分') + ' (' + (t.hours || 0) + 'h)</span>' +
+      '<span class="pill">総深夜 ' + (QRTC.durationJa(t.nightMinutes) || '0分') + ' (' + (t.nightHours || 0) + 'h)</span>' +
       (an.total
         ? '<span class="pill issue">이상 ' + an.total + '일 — 未退勤 ' + an.open + ' · 退勤のみ ' + an.orphan + ' · 長時間 ' + an.long + '</span>'
         : '<span class="pill ok">이상 없음</span>') +
       ((t.offlineDays || 0) ? '<span class="pill">補記 ' + t.offlineDays + '일</span>' : '');
+    renderLockUi(j);
     // 서버에만 있는 사번(브라우저 명부에 없음)도 선택할 수 있게 채워 둔다
     var known = {};
     Array.prototype.forEach.call($('m-emp').options, function (o) { if (o.value) { known[o.value] = true; } });
@@ -924,10 +999,12 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     list.forEach(function (emp) { root.appendChild(buildMonthlyDoc(j.month, emp)); });
   }
 
-  /** 한 사람분 月次出勤簿 (A4) — v1.6: 회사명·거점·이상 배지·[보정] */
+  /** 한 사람분 月次出勤簿 (A4) — v1.6: 회사명·거점·이상 배지·[보정] / v1.7: 마감 기간·深夜 */
   function buildMonthlyDoc(month, emp) {
-    var rows = QRTC.monthlyRows(month, (emp && emp.days) || []);
+    var cd = QRTC.normalizeClosingDay(monthlyData && monthlyData.closingDay != null ? monthlyData.closingDay : currentClosingDay());
+    var rows = QRTC.monthlyRows(month, (emp && emp.days) || [], cd);
     var t = (emp && emp.totals) || {};
+    var periodText = (monthlyData && monthlyData.period && monthlyData.period.label) || QRTC.periodLabelJa(month, cd);
     var trs = rows.map(function (r) {
       var issues = QRTC.dayIssues(r);
       var main = issues.filter(function (k) { return QRTC.isMainIssue(k); });
@@ -940,14 +1017,17 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       main.forEach(function (k) { rest = rest.split(QRTC.issueLabel(k)).join(''); });
       rest = rest.replace(/\s*\/\s*(\/\s*)*/g, ' / ').replace(/^\s*\/\s*|\s*\/\s*$/g, '').trim();
       var hint = issues.indexOf('open') >= 0 ? '퇴근' : (issues.indexOf('orphan') >= 0 ? '출근' : (r.hasData ? '퇴근' : '출근'));
+      // 마감 기간이 두 달에 걸치면 날짜만으로는 어느 달인지 알 수 없다 — '12/15' 로 적는다
+      var dateText = cd ? (String(r.date).slice(5, 7) + '/' + String(r.date).slice(8, 10)) : r.day;
       return '<tr class="' + cls + '">' +
-        '<td>' + r.day + '</td>' +
+        '<td>' + esc(dateText) + '</td>' +
         '<td>' + esc(r.weekdayJa) + '</td>' +
         '<td>' + esc(r.label) + '</td>' +
         '<td class="l">' + esc(r.holidayName || '') + '</td>' +
         '<td>' + esc(r.inText || '') + '</td>' +
         '<td>' + esc(r.outText || '') + '</td>' +
         '<td>' + esc(r.durationText || '') + '</td>' +
+        '<td>' + esc(r.nightText || '') + '</td>' +
         '<td class="l">' + badges + esc(rest) + '</td>' +
         '<td class="noprint">' + fixBtn((emp && emp.id) || '', (emp && emp.name) || '', r.date, hint) + '</td>' +
         '</tr>';
@@ -963,15 +1043,18 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       '<table class="meta"><tbody>' +
       '<tr><th>社員番号</th><td>' + esc((emp && emp.id) || '') + '</td><th>氏名</th><td>' + esc((emp && emp.name) || '') + '</td></tr>' +
       '<tr><th>対象年月</th><td>' + esc(monthTitleJa(month)) + '</td><th>拠点</th><td>' + esc(org.location || '') + '</td></tr>' +
+      '<tr><th>対象期間</th><td colspan="3">' + esc(periodText) + '　（' + esc(QRTC.closingNameJa(cd)) + '）' +
+        (monthlyData && monthlyData.locked ? '　<b>※ 締め処理済（마감 확정）</b>' : '') + '</td></tr>' +
       '</tbody></table>' +
       '<table class="mt"><thead><tr>' +
-      '<th style="width:8mm">日</th><th style="width:8mm">曜</th><th style="width:10mm">区分</th>' +
-      '<th style="width:26mm">祝日</th><th style="width:15mm">出勤</th><th style="width:15mm">退勤</th>' +
-      '<th style="width:18mm">勤務時間</th><th>備考</th><th class="noprint" style="width:11mm">補正</th></tr></thead><tbody>' +
+      '<th style="width:' + (cd ? 12 : 8) + 'mm">日</th><th style="width:8mm">曜</th><th style="width:10mm">区分</th>' +
+      '<th style="width:24mm">祝日</th><th style="width:14mm">出勤</th><th style="width:14mm">退勤</th>' +
+      '<th style="width:17mm">勤務時間</th><th style="width:14mm">深夜</th><th>備考</th><th class="noprint" style="width:11mm">補正</th></tr></thead><tbody>' +
       trs +
       '<tr class="total"><td colspan="4" style="text-align:left;padding-left:1.4mm">勤務日数 ' + (t.closedDays || 0) + '日 / 総勤務時間</td>' +
       '<td colspan="2">' + esc(QRTC.durationJa(t.minutes) || '0分') + '</td>' +
       '<td>' + (t.hours || 0) + 'h</td>' +
+      '<td>' + (QRTC.durationJa(t.nightMinutes) || '-') + '</td>' +
       '<td class="l">' + ((t.openDays || 0) ? ('未退勤 ' + t.openDays + '日') : '') + '</td>' +
       '<td class="noprint"></td></tr>' +
       '</tbody></table>' +
@@ -979,7 +1062,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       '<div class="box"><div class="lab">本人確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
       '<div class="box"><div class="lab">管理者確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
       '</div>' +
-      '<p class="doc-note">※ QR 打刻記録（出勤・退勤・勤務時間）をもとに作成。休憩時間・残業代・有給などの社内規程による計算は含みません。</p>';
+      '<p class="doc-note">※ QR 打刻記録（出勤・退勤・勤務時間・深夜）をもとに作成。深夜は 22:00～翌05:00 の時間帯分のみを数え、割増率は含みません。休憩時間・残業代・有給などの社内規程による計算も含みません。</p>';
     return el;
   }
 
@@ -990,12 +1073,51 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     }
     if (typeof QRTC.monthlyCsv !== 'function') { msg('monthly-msg', '이 페이지를 새로고침(Ctrl+F5)해 주세요 — 라이브러리 버전이 다릅니다.', 'bad'); return; }
     var month = monthlyData.month || String($('m-month').value || '');
+    var cd = QRTC.normalizeClosingDay(monthlyData.closingDay != null ? monthlyData.closingDay : currentClosingDay());
     var csv = QRTC.monthlyCsv(month, monthlyData.employees, {
-      company: org.company, location: org.location, generated: monthlyData.generatedJst || ''
+      company: org.company, location: org.location, generated: monthlyData.generatedJst || '',
+      closingDay: cd
     });
     if (download('月次出勤簿_' + month + '.csv', csv)) {
       msg('monthly-msg', 'CSV를 내려받았습니다 (' + month + ' · 엑셀 호환 UTF-8 BOM).', 'ok');
     }
+  }
+
+  /** v1.7: 마감 잠금 상태 — 버튼·배지 (서버가 잠금 정보를 주지 않는 구버전이면 '알 수 없음') */
+  function renderLockUi(j) {
+    var badge = $('m-lock-badge');
+    var bLock = $('btn-lock-month'), bUnlock = $('btn-unlock-month');
+    var locked = !!(j && j.locked);
+    var known = !!(j && (j.locked != null));
+    if (bLock) { bLock.disabled = locked || !known; }
+    if (bUnlock) { bUnlock.disabled = !locked; }
+    if (!badge) { return; }
+    if (!known) { badge.innerHTML = '<span class="muted">마감 잠금: 서버 v' + esc(QRTC.SERVER_MIN_VERSION) + ' 이상에서 쓸 수 있습니다 (새 Code.gs 배포 필요)</span>'; return; }
+    badge.innerHTML = locked
+      ? '<span class="pill issue">🔒 마감 확정 (잠금) — [보정] 막힘' + (j.lockedAt ? ' · ' + esc(j.lockedAt) : '') + '</span>'
+      : '<span class="pill">마감 전 — [보정] 가능</span>';
+  }
+
+  /** v1.7: 이 달 마감 확정 / 해제 — 서버 action=lockMonth · unlockMonth (관리자 키) */
+  function setMonthLock(lock) {
+    if (!monthlyData) { msg('monthly-msg', '먼저 [불러오기]로 마감표를 만드세요.', 'bad'); return; }
+    var key = apiKey();
+    if (!key) { msg('monthly-msg', '설정 탭의 관리자 키를 넣으세요. (서버 스크립트 속성 ADMIN_KEY)', 'bad'); return; }
+    var month = monthlyData.month || String($('m-month').value || '');
+    var cd = currentClosingDay();
+    var period = QRTC.periodLabelJa(month, cd);
+    var what = lock
+      ? '이 기간을 마감 확정으로 잠급니다.\n잠긴 기간은 [보정]으로 고칠 수 없습니다(해제하면 다시 가능).\n\n'
+      : '마감 잠금을 해제합니다. 해제하면 다시 [보정]할 수 있습니다.\n\n';
+    if (!confirm(what + month + ' · ' + QRTC.closingNameJa(cd) + '\n' + period)) { return; }
+    msg('monthly-msg', lock ? '마감 확정 중…' : '마감 해제 중…');
+    apiPost({ action: lock ? 'lockMonth' : 'unlockMonth', key: key, month: month, closingDay: cd })
+      .then(function (j) {
+        checkServerVersion(j);
+        if (!j || !j.ok) { msg('monthly-msg', '실패: ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
+        loadMonthly(j.message || (lock ? '마감 확정했습니다.' : '마감을 해제했습니다.'));
+      })
+      .catch(function (e) { msg('monthly-msg', '실패: ' + (e && e.message ? e.message : e), 'bad'); });
   }
 
   function printMonthly() {
@@ -1204,6 +1326,14 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   $('btn-save-org').addEventListener('click', saveOrg);
   $('today-filter').addEventListener('change', function () { if (todayData) { renderToday(todayData); } });
   $('m-filter').addEventListener('change', function () { if (monthlyData) { renderMonthly(monthlyData); } });
+  $('m-closing').addEventListener('change', function () { setClosingDay($('m-closing').value, true); });
+  $('s-closing').addEventListener('change', function () {
+    setClosingDay($('s-closing').value, false);
+    msg('org-msg', '마감일을 ' + QRTC.closingNameJa(closingDay) + ' 로 저장했습니다.', 'ok');
+    if (monthlyData) { loadMonthly(); }
+  });
+  $('btn-lock-month').addEventListener('click', function () { setMonthLock(true); });
+  $('btn-unlock-month').addEventListener('click', function () { setMonthLock(false); });
   $('btn-fix-ok').addEventListener('click', submitFix);
   $('btn-fix-cancel').addEventListener('click', closeFix);
   $('fix-kind').addEventListener('change', fixKindChanged);
@@ -1231,6 +1361,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     if (!(window.QRTC && QRTC.hasStrongRandom())) { $('weak-warn').style.display = ''; }
     if ($('ver-chip')) { $('ver-chip').textContent = 'v' + APP_VERSION + ' · 打刻はQRのみ'; }
     if ($('m-month') && !$('m-month').value) { $('m-month').value = QRTC.currentMonthJst(); }
+    renderClosingSelects();
     monthEmpOptions(roster);
     resetForm();
     renderTable();
