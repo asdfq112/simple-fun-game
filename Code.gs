@@ -1,6 +1,6 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.2.0
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.2.1
  * ============================================================
  *  구성
  *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계"
@@ -13,6 +13,16 @@
  *   3) 편집기에서 setup() 한 번 실행 → 탭·머리글·샘플 5명·서식 준비
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
+ *
+ *  v1.2.1 변경 (지윤 님 요청: "근무시간은 분단위로 기록하고 타각 시간도 초 단위는 필요없어 분단위로 간다")
+ *   1. 타각 시각은 분 단위까지 — 打刻로그 '일시(JST)', 근무집계 '출근시각'·'퇴근시각', 메일 본문,
+ *      응답 timeJst 가 모두 "2026-12-15 09:01" 형식(초 없음)이다. 초는 기록하지 않는다.
+ *   2. 근무시간은 분 단위 — 근무집계 '근무시간(분)'(정수), 직원별 합계 '총 근무시간(분)'(SUMIF).
+ *      예전 '근무시간' 글자(8시간 30분) 자리를 분(510)이 대신한다. '근무시간(시간)'(8.50)은
+ *      분÷60 파생값으로 남겨 두어 급여 계산에 그대로 쓸 수 있다.
+ *   3. 중복 打刻 판정을 분 단위 저장에 맞춘다 — 같은 분이거나 바로 다음 분이면 중복으로 본다.
+ *      (연달아 두 번 찍혔을 때 곧바로 '퇴근'으로 넘어가 출근 기록이 깨지는 것을 막는다)
+ *   4. setup() 이 기존 근무집계의 '8시간 30분' 글자를 분(510)으로 바꾸고 머리글을 맞춘다. 바꾼 줄 수를 로그로 알린다.
  *
  *  v1.2.0 변경 (지윤 님 요청)
  *   1. 打刻로그 간소화 — '일시(JST)', '사번', '이름', '구분' 4열만 남긴다.
@@ -52,18 +62,18 @@ var CFG = {
   SEND_MAIL: true,                 // 본인 메일로 打刻 알림
   MAIL_SENDER_NAME: 'QR 출퇴근',
   MAIL_FROM: '',                   // 회사 메일 주소(별칭). 비우면 기본 발신자(시트 주인 계정)
-  DUP_WINDOW_SEC: 60,              // 같은 직원 60초 내 재打刻 → 중복으로 무시
+  DUP_WINDOW_SEC: 60,              // 같은 직원 재打刻 → 중복으로 무시 (분 단위 저장이라 같은 분·바로 다음 분까지)
   PIN_MAX_FAILS: 5,                // 창(아래) 안에서 PIN 5회 실패 → 잠금
   PIN_FAIL_WINDOW_SEC: 600,        // 실패 횟수 집계 창 10분
   PIN_LOCK_SEC: 300,               // 잠금 5분
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
-  VERSION: '1.2.0'
+  VERSION: '1.2.1'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
 var LOG_HEADER = ['일시(JST)', '사번', '이름', '구분'];                                   // v1.2: 4열
-var WORK_HEADER = ['근무일', '사번', '이름', '출근시각', '퇴근시각', '근무시간', '근무시간(시간)'];
-var TOTAL_HEADER = ['사번', '이름', '총 근무횟수', '총 근무시간(시간)'];
+var WORK_HEADER = ['근무일', '사번', '이름', '출근시각', '퇴근시각', '근무시간(분)', '근무시간(시간)'];   // v1.2.1: 근무시간 → 분 단위 정수
+var TOTAL_HEADER = ['사번', '이름', '총 근무횟수', '총 근무시간(분)', '총 근무시간(시간)'];            // v1.2.1: 총 근무시간(분) 추가
 
 /* ============================================================
  * 1. 순수 로직 (Apps Script API를 쓰지 않는다 → Node에서 단위 테스트함)
@@ -131,13 +141,13 @@ function toJstParts_(input) {
 
 function p2_(n) { return (n < 10 ? '0' : '') + n; }
 
-/** 서버 시각 → "2026-12-14 08:31:02" (JST) */
+/** 서버 시각 → "2026-12-14 08:31" (JST, 분 단위 — v1.2.1에서 초를 뺐다) */
 function formatJst_(input) {
   var p = toJstParts_(input);
-  return p.y + '-' + p2_(p.mo) + '-' + p2_(p.d) + ' ' + p2_(p.h) + ':' + p2_(p.mi) + ':' + p2_(p.s);
+  return p.y + '-' + p2_(p.mo) + '-' + p2_(p.d) + ' ' + p2_(p.h) + ':' + p2_(p.mi);
 }
 
-/** "2026-12-14 08:31:02"(JST) → ms. 형식이 아니면 NaN. */
+/** "2026-12-14 08:31"(JST) → ms(초=0). 초가 적힌 예전 값("...08:31:02")도 읽는다. 형식이 아니면 NaN. */
 function parseJst_(s) {
   var m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/.exec(String(s == null ? '' : s).trim());
   if (!m) { return NaN; }
@@ -155,16 +165,21 @@ function cellToMs_(v, jstString) {
   return parseJst_(jstString == null ? String(v == null ? '' : v) : jstString);
 }
 
-/** 중복 打刻 판정: 같은 분이거나, 60초 창 안이면 중복 */
+/** 중복 打刻 판정 — 시각을 분 단위까지만 저장하므로 그에 맞춰 본다.
+ *  같은 분이면 중복이고, 저장된 분(초=0)과 비교해 DUP_WINDOW_SEC(60초) + 1분 안쪽도 중복으로 본다.
+ *  (같은 사람이 연달아 두 번 찍혔을 때 바로 '퇴근'으로 넘어가 근무기록이 깨지는 것을 막는다)
+ */
 function isDuplicate_(last, nowStr, nowMs, windowSec) {
   if (!last) { return false; }
   var lastStr = String(last.timeStr == null ? '' : last.timeStr);
-  if (lastStr && nowStr && lastStr.length >= 16 && lastStr.slice(0, 16) === nowStr.slice(0, 16)) { return true; }
+  var nowS = String(nowStr == null ? '' : nowStr);
+  if (lastStr && nowS && lastStr.length >= 16 && nowS.length >= 16 && lastStr.slice(0, 16) === nowS.slice(0, 16)) { return true; }
   var lms = Number(last.ms);
   if (isFinite(lms) && lms > 0) {
+    var toleranceMs = (Number(windowSec) || 0) * 1000 + 60000;   // 분 단위 저장에 따른 최대 1분 여유
     var diff = nowMs - lms;
-    if (diff >= 0 && diff < windowSec * 1000) { return true; }
-    if (diff < 0 && diff > -windowSec * 1000) { return true; }   // 시계 오차 수준
+    if (diff >= 0 && diff < toleranceMs) { return true; }
+    if (diff < 0 && diff > -toleranceMs) { return true; }        // 시계 오차 수준
   }
   return false;
 }
@@ -231,7 +246,8 @@ function shiftDate_(timeJst) {
 /**
  * 출근시각·퇴근시각(JST 문자열) → 근무시간.
  * 자정을 넘기는 야간근무도 밀리초 차이로 계산한다 (예: 22:00 → 다음날 06:00 = 8시간).
- * 반환: { ms, minutes, text: '8시간 05분', hours: 8.08 } | null(형식 오류·역순)
+ * 반환: { ms, minutes, hours, text: '8시간 05분' } | null(형식 오류·역순)
+ * v1.2.1: 근무시간은 분 단위 정수(minutes)가 기준이다. hours 는 minutes÷60 (소수 둘째 자리).
  */
 function workDuration_(inJst, outJst) {
   var a = parseJst_(inJst);
@@ -245,9 +261,25 @@ function workDuration_(inJst, outJst) {
   return {
     ms: ms,
     minutes: minutes,
-    text: h + '시간 ' + p2_(mi) + '분',
-    hours: Math.round(ms / 36000) / 100               // 소수 둘째 자리 (8.50)
+    hours: Math.round(minutes / 60 * 100) / 100,       // 분을 기준으로 환산 (8.50)
+    text: h + '시간 ' + p2_(mi) + '분'
   };
+}
+
+/**
+ * 근무시간 칸 값 → 분(정수). 510 / '510' / '8시간 30분' / '8時間 30分' / '8:30' 을 읽는다.
+ * (v1.2.1 이전 시트의 '8시간 30분' 글자를 분으로 바꿀 때 쓴다) 읽을 수 없으면 null.
+ */
+function durationTextToMinutes_(v) {
+  if (v == null || v === '') { return null; }
+  if (typeof v === 'number') { return isFinite(v) ? Math.round(v) : null; }
+  var s = String(v).trim();
+  if (!s) { return null; }
+  if (/^\d+(\.\d+)?$/.test(s)) { return Math.round(Number(s)); }
+  var m = /^(\d+)\s*(?:시간|時間)\s*(\d+)\s*(?:분|分)?$/.exec(s);
+  if (!m) { m = /^(\d{1,3}):(\d{2})$/.exec(s); }
+  if (!m) { return null; }
+  return (+m[1]) * 60 + (+m[2]);
 }
 
 /** 일본어 메일 제목 — 예: [打刻] 09:01 出勤（山田 太郎） */
@@ -277,7 +309,7 @@ function fail_(code, message, extra) {
  *   lastPunch_(id)  { ms, timeStr, kind } | null
  *   appendLog_(rec) 로그 1행 추가 (4열)
  *   appendShift_(rec)        근무집계에 출근 줄 열기
- *   closeShift_(rec)         근무집계에서 짝 찾아 퇴근시각·근무시간 채우기 → { matched, hours }
+ *   closeShift_(rec)         근무집계에서 짝 찾아 퇴근시각·근무시간 채우기 → { matched, minutes, hours }
  *   notify_(to, subject, body) → boolean
  *   getPinState_(token) / setPinState_(token, state|null)
  */
@@ -337,6 +369,7 @@ function handlePunch_(payload, ctx) {
   }
 
   // 근무집계: 출근 → 새 줄, 퇴근 → 짝이 되는 미퇴근 줄 마감 (실패해도 打刻은 성공)
+  var workMinutes = null;
   var hours = null;
   var paired = null;
   try {
@@ -345,7 +378,8 @@ function handlePunch_(payload, ctx) {
     } else if (ctx.closeShift_) {
       var closed = ctx.closeShift_(rec) || {};
       paired = closed.matched ? 'closed' : 'orphan';
-      hours = closed.matched ? (closed.hours == null ? null : closed.hours) : null;
+      workMinutes = closed.matched ? (closed.minutes == null ? null : closed.minutes) : null;
+      hours = workMinutes == null ? null : Math.round(workMinutes / 60 * 100) / 100;
     }
   } catch (eShift) {
     warnings.push('shift: ' + eShift);
@@ -362,7 +396,7 @@ function handlePunch_(payload, ctx) {
   return {
     ok: true, duplicate: false, code: 'OK',
     name: emp.name, kind: kind, kindJa: kindJa_(kind), timeJst: timeJst,
-    workDate: shiftDate_(timeJst), hours: hours,
+    workDate: shiftDate_(timeJst), workMinutes: workMinutes, hours: hours,
     mailSent: mailSent, warnings: warnings,
     message: emp.name + ' ' + timeJst.slice(11, 16) + ' ' + kind
   };
@@ -542,7 +576,8 @@ function appendShift_(rec) {
 
 /**
  * 근무집계: 그 직원의 "퇴근시각이 비어 있는" 가장 마지막 출근 줄을 찾아 마감한다.
- * 찾으면 { matched: true, row, hours } · 없으면 퇴근만 새 줄로 남기고 { matched: false, orphan: true }
+ * 채우는 값: 퇴근시각(분 단위) · 근무시간(분) · 근무시간(시간)
+ * 찾으면 { matched: true, row, minutes, hours } · 없으면 퇴근만 새 줄로 남기고 { matched: false, orphan: true }
  */
 function closeShift_(rec) {
   var sh = sheet_(CFG.SHEET_WORK);
@@ -560,8 +595,8 @@ function closeShift_(rec) {
       var inStr = cellToJstString_(r[3]);
       var d = workDuration_(inStr, rec.timeJst);
       var row = start + i;
-      sh.getRange(row, 5, 1, 3).setValues([[rec.timeJst, d ? d.text : '', d ? d.hours : '']]);
-      return { matched: true, row: row, hours: d ? d.hours : null };
+      sh.getRange(row, 5, 1, 3).setValues([[rec.timeJst, d ? d.minutes : '', d ? d.hours : '']]);
+      return { matched: true, row: row, minutes: d ? d.minutes : null, hours: d ? d.hours : null };
     }
   }
   sh.appendRow([shiftDate_(rec.timeJst), rec.id, rec.name, '', rec.timeJst, '', '']);
@@ -670,15 +705,15 @@ function setup() {
   log.getRange('A2:A').setNumberFormat('@');        // 일시를 문자열 그대로 보존
   log.setFrozenRows(1);
 
-  // --- 근무집계 탭 (v1.2 신규) ---
+  // --- 근무집계 탭 (v1.2 신규 / v1.2.1: 근무시간을 분 단위로) ---
   var work = ss.getSheetByName(CFG.SHEET_WORK);
   if (!work) { work = ss.insertSheet(CFG.SHEET_WORK); }
-  if (work.getLastRow() === 0) {
-    work.getRange(1, 1, 1, WORK_HEADER.length).setValues([WORK_HEADER]);
-  }
+  var workConverted = (work.getLastRow() > 1) ? migrateWorkMinutes_(work) : 0;
+  work.getRange(1, 1, 1, WORK_HEADER.length).setValues([WORK_HEADER]);
   work.getRange(1, 1, 1, WORK_HEADER.length).setFontWeight('bold').setBackground('#eeeeee');
   work.getRange('A2:B').setNumberFormat('@');       // 근무일·사번 글자 그대로
-  work.getRange('D2:F').setNumberFormat('@');       // 출근/퇴근시각·근무시간 글자 그대로
+  work.getRange('D2:E').setNumberFormat('@');       // 출근·퇴근시각 글자 그대로
+  work.getRange('F2:F').setNumberFormat('0');       // 근무시간(분) 정수
   work.getRange('G2:G').setNumberFormat('0.00');    // 근무시간(시간) 소수 둘째 자리
   work.setFrozenRows(1);
 
@@ -687,7 +722,8 @@ function setup() {
 
   var msg = '준비 완료. 직원 ' + Math.max(0, emp.getLastRow() - 1) + '명, 로그 ' + Math.max(0, log.getLastRow() - 1) +
     '행, 근무집계 ' + Math.max(0, work.getLastRow() - 1) + '행, 합계 ' + totalRows + '명.' +
-    (migrated ? ' (打刻로그를 4열로 정리했습니다)' : '');
+    (migrated ? ' (打刻로그를 4열로 정리했습니다)' : '') +
+    (workConverted ? ' (근무집계 근무시간 ' + workConverted + '줄을 분 단위로 바꿨습니다)' : '');
   Logger.log(msg);
   return msg;
 }
@@ -702,7 +738,32 @@ function refreshTotals() {
   return msg;
 }
 
-/** 직원 목록 → 직원별 합계 시트의 사번/이름 + COUNTIFS/SUMIF 수식 */
+/**
+ * v1.2.1 이전 근무집계의 '근무시간' 글자('8시간 30분')를 분 정수(510)로 바꾼다.
+ * '근무시간(시간)'이 빈칸이면 분÷60으로 같이 채운다. 바꾼 줄 수를 돌려준다.
+ * 숫자로 이미 들어 있는 칸은 그대로 둔다(여러 번 실행해도 안전).
+ */
+function migrateWorkMinutes_(sh) {
+  var last = sh.getLastRow();
+  if (last < 2) { return 0; }
+  var range = sh.getRange(2, 6, last - 1, 2);            // F=근무시간(분), G=근무시간(시간)
+  var vals = range.getValues();
+  var out = [];
+  var changed = 0;
+  for (var i = 0; i < vals.length; i++) {
+    var f = vals[i][0];
+    var g = vals[i][1];
+    var min = durationTextToMinutes_(f);
+    if (min == null) { out.push([f, g]); continue; }     // 빈칸·읽을 수 없는 값은 그대로
+    var gOut = (g === '' || g == null) ? Math.round(min / 60 * 100) / 100 : g;
+    if (String(f) !== String(min) || String(g) !== String(gOut)) { changed++; }
+    out.push([min, gOut]);
+  }
+  if (changed) { range.setValues(out); }
+  return changed;
+}
+
+/** 직원 목록 → 직원별 합계 시트의 사번/이름 + COUNTIFS/SUMIF 수식 (v1.2.1: 근무시간은 분 합계 기준) */
 function syncTotals_(ss) {
   var emp = ss.getSheetByName(CFG.SHEET_EMPLOYEES);
   var tot = ss.getSheetByName(CFG.SHEET_TOTAL);
@@ -731,7 +792,8 @@ function syncTotals_(ss) {
     values.push([
       id, name,
       '=COUNTIFS(' + q + '!$B:$B, $A' + rn + ', ' + q + '!$E:$E, "<>")',
-      '=SUMIF(' + q + '!$B:$B, $A' + rn + ', ' + q + '!$G:$G)'
+      '=SUMIF(' + q + '!$B:$B, $A' + rn + ', ' + q + '!$F:$F)',
+      '=IF($D' + rn + '="", "", ROUND($D' + rn + ' / 60, 2))'
     ]);
   }
   if (values.length) {
@@ -739,7 +801,8 @@ function syncTotals_(ss) {
   }
   tot.getRange('A2:A').setNumberFormat('@');
   tot.getRange('C2:C').setNumberFormat('0');
-  tot.getRange('D2:D').setNumberFormat('0.00');
+  tot.getRange('D2:D').setNumberFormat('0');        // 총 근무시간(분)
+  tot.getRange('E2:E').setNumberFormat('0.00');     // 총 근무시간(시간)
   return values.length;
 }
 
@@ -759,25 +822,31 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
-  t('설정: 버전 1.2.0', CFG.VERSION === '1.2.0');
+  t('설정: 버전 1.2.1', CFG.VERSION === '1.2.1');
   t('설정: PIN 없이 打刻 (REQUIRE_PIN=false)', CFG.REQUIRE_PIN === false);
   t('설정: 打刻로그 4열', LOG_HEADER.length === 4 && LOG_HEADER.join(',') === '일시(JST),사번,이름,구분');
-  t('설정: 근무집계 7열', WORK_HEADER.length === 7);
+  t('설정: 근무집계 7열 · 근무시간(분)', WORK_HEADER.length === 7 && WORK_HEADER[5] === '근무시간(분)');
+  t('설정: 직원별 합계 5열 · 총 근무시간(분)', TOTAL_HEADER.length === 5 && TOTAL_HEADER[3] === '총 근무시간(분)');
   t('QR 파싱: PKL: 접두사 제거', parseQrPayload_('PKL:abcdef0123456789abcdef0123456789') === 'abcdef0123456789abcdef0123456789');
   t('QR 파싱: 이상한 문자열 거부', parseQrPayload_('hello world!') === '');
   t('출근/퇴근 토글', decideKind_('') === '출근' && decideKind_('출근') === '퇴근' && decideKind_('퇴근') === '출근');
-  t('JST 변환 (UTC 2026-12-14T00:00:00Z → 09:00)', formatJst_(Date.UTC(2026, 11, 14, 0, 0, 0)) === '2026-12-14 09:00:00');
-  t('JST 역변환', parseJst_('2026-12-14 09:00:00') === Date.UTC(2026, 11, 14, 0, 0, 0));
+  t('JST 변환 (UTC 2026-12-14T00:00:00Z → 09:00, 초 없음)', formatJst_(Date.UTC(2026, 11, 14, 0, 0, 0)) === '2026-12-14 09:00');
+  t('JST 변환: 초는 버린다 (00:00:59 → 09:00)', formatJst_(Date.UTC(2026, 11, 14, 0, 0, 59)) === '2026-12-14 09:00');
+  t('JST 역변환', parseJst_('2026-12-14 09:00') === Date.UTC(2026, 11, 14, 0, 0, 0));
+  t('JST 역변환: 예전 초 값도 읽음', parseJst_('2026-12-14 09:00:02') === Date.UTC(2026, 11, 14, 0, 0, 2));
 
-  var d46 = workDuration_('2026-12-15 08:46:00', '2026-12-15 17:16:00');
-  t('근무시간 8시간 30분', !!d46 && d46.text === '8시간 30분' && d46.hours === 8.5);
-  var dNight = workDuration_('2026-12-15 22:00:00', '2026-12-16 06:00:00');
-  t('야간근무(자정 넘김) 8시간', !!dNight && dNight.text === '8시간 00분' && dNight.hours === 8);
-  t('근무시간 역순은 계산 안 함', workDuration_('2026-12-15 17:00:00', '2026-12-15 09:00:00') === null);
+  var d46 = workDuration_('2026-12-15 08:46', '2026-12-15 17:16');
+  t('근무시간 510분 / 8시간 30분', !!d46 && d46.minutes === 510 && d46.text === '8시간 30분' && d46.hours === 8.5);
+  var dSec = workDuration_('2026-12-15 09:00:30', '2026-12-15 17:30:20');
+  t('분 단위 내림 (8시간 29분 = 509분)', !!dSec && dSec.minutes === 509);
+  var dNight = workDuration_('2026-12-15 22:00', '2026-12-16 06:00');
+  t('야간근무(자정 넘김) 480분', !!dNight && dNight.minutes === 480 && dNight.text === '8시간 00분' && dNight.hours === 8);
+  t('근무시간 역순은 계산 안 함', workDuration_('2026-12-15 17:00', '2026-12-15 09:00') === null);
+  t('근무시간 칸 해석 (8시간 30분 → 510)', durationTextToMinutes_('8시간 30분') === 510 && durationTextToMinutes_(496) === 496 && durationTextToMinutes_('8:05') === 485);
   t('일본어 구분', kindJa_('출근') === '出勤' && kindJa_('퇴근') === '退勤');
-  t('일본어 메일 제목', mailSubject_('출근', '2026-12-15 09:01:02', '山田 太郎') === '[打刻] 09:01 出勤（山田 太郎）');
-  t('일본어 메일 본문', mailBody_('퇴근', '2026-12-15 18:03:00', '山田 太郎') ===
-    '山田 太郎 様\n\n2026-12-15 18:03:00 (JST) に「退勤」として記録されました。');
+  t('일본어 메일 제목', mailSubject_('출근', '2026-12-15 09:01', '山田 太郎') === '[打刻] 09:01 出勤（山田 太郎）');
+  t('일본어 메일 본문 (분 단위)', mailBody_('퇴근', '2026-12-15 18:03', '山田 太郎') ===
+    '山田 太郎 様\n\n2026-12-15 18:03 (JST) に「退勤」として記録されました。');
 
   var TOK = 'tok00000000000000000000000000001';
   var rows = [['E001', '테스트', 'a@example.com', '1234', TOK, 'TRUE']];
@@ -798,16 +867,17 @@ function selfTest() {
         return null;
       },
       appendLog_: function (r) { log.push(r); },
-      appendShift_: function (r) { work.push({ open: r.timeJst, id: r.id, closed: '' }); },
+      appendShift_: function (r) { work.push({ open: r.timeJst, id: r.id, closed: '', minutes: null }); },
       closeShift_: function (r) {
         for (var i = work.length - 1; i >= 0; i--) {
           if (work[i].id === r.id && !work[i].closed) {
             work[i].closed = r.timeJst;
             var d = workDuration_(work[i].open, r.timeJst);
-            return { matched: true, hours: d ? d.hours : null };
+            work[i].minutes = d ? d.minutes : null;
+            return { matched: true, minutes: work[i].minutes, hours: d ? d.hours : null };
           }
         }
-        work.push({ open: '', id: r.id, closed: r.timeJst });
+        work.push({ open: '', id: r.id, closed: r.timeJst, minutes: null });
         return { matched: false };
       },
       notify_: function (to, subject, body) { mail.push({ to: to, subject: subject, body: body }); return true; },
@@ -820,21 +890,24 @@ function selfTest() {
   // --- v1.1 기본 모드: PIN 없이 打刻 ---
   var r1 = handlePunch_({ qr: 'PKL:' + TOK, device: 'Mozilla/5.0', photo: 'data:image/jpeg;base64,AA==' }, ctxOf(T0));
   t('PIN 없이 打刻: 출근', r1.ok === true && r1.kind === '출근' && log.length === 1);
-  t('打刻로그에 4개 값만', log[0].timeJst === '2026-12-15 09:00:00' && log[0].id === 'E001' &&
+  t('打刻로그에 4개 값만 (일시는 분 단위)', log[0].timeJst === '2026-12-15 09:00' && log[0].id === 'E001' &&
     log[0].name === '테스트' && log[0].kind === '출근');
   t('기기·사진·IP 저장 안 함', log[0].device === undefined && log[0].photoUrl === undefined && log[0].ip === undefined);
-  t('출근하면 근무집계 줄 열림', work.length === 1 && work[0].open === '2026-12-15 09:00:00' && !work[0].closed);
+  t('출근하면 근무집계 줄 열림', work.length === 1 && work[0].open === '2026-12-15 09:00' && !work[0].closed);
   t('응답에 직원 이름 포함', r1.name === '테스트');
 
   var r2 = handlePunch_({ qr: 'PKL:' + TOK }, ctxOf(T0 + 10 * 1000));
-  t('60초 내 중복은 기록하지 않음', r2.ok === true && r2.duplicate === true && log.length === 1);
+  t('±60초 내 중복은 기록하지 않음', r2.ok === true && r2.duplicate === true && log.length === 1);
+  var r2b = handlePunch_({ qr: 'PKL:' + TOK }, ctxOf(T0 + 65 * 1000));       // 09:01:05 — 바로 다음 분
+  t('바로 다음 분 재打刻도 중복', r2b.ok === true && r2b.duplicate === true && log.length === 1);
 
   var r3 = handlePunch_({ qr: 'PKL:' + TOK }, ctxOf(T0 + 8 * 3600 * 1000 + 30 * 60 * 1000));   // 17:30
   t('PIN 없이 打刻: 다음에는 퇴근', r3.ok === true && r3.kind === '퇴근' && log.length === 2);
-  t('퇴근하면 근무시간 8시간 30분', r3.hours === 8.5 && work.length === 1 && work[0].closed === '2026-12-15 17:30:00');
+  t('퇴근하면 근무시간 510분 / 8시간 30분', r3.workMinutes === 510 && r3.hours === 8.5 &&
+    work.length === 1 && work[0].closed === '2026-12-15 17:30' && work[0].minutes === 510);
   t('메일은 일본어 제목·본문', mail.length === 2 &&
     mail[0].subject === '[打刻] 09:00 出勤（테스트）' &&
-    mail[0].body === '테스트 様\n\n2026-12-15 09:00:00 (JST) に「出勤」として記録されました。');
+    mail[0].body === '테스트 様\n\n2026-12-15 09:00 (JST) に「出勤」として記録されました。');
   t('메일에 사번·기기·IP 없음', mail[0].body.indexOf('E001') < 0 && mail[0].body.indexOf('Mozilla') < 0);
 
   // --- 짝 없는 퇴근: 마지막 기록이 출근인데 근무집계에 미퇴근 줄이 없을 때 ---
