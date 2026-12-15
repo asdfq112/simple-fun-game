@@ -5,10 +5,16 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QR 출퇴근 — 관리자 (직원 등록 · QR 발급 · 인쇄)</title>
 <!--
-  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.5.0
+  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.6.0
   · 이 페이지는 회사 PC에서만 열고, 직원에게 배포하지 않는다.
   · 명부와 토큰은 이 브라우저의 localStorage에만 저장된다. (서버로 보내지 않음)
   · 라이브러리: lib/qrcode-generator.js (QR 생성, 오프라인), lib/qr-tc-core.js (공통 로직)
+  · v1.6.0: 퇴근 누락·이상 기록 확인과 보정, 마감표 CSV, 회사명·거점.
+      1) 오늘 현황·월별 마감표에 이상 기록(未退勤·退勤のみ·長時間) 배지와 '이상만' 필터.
+      2) [보정] 버튼 → 구분(출근/퇴근)·시각·이유를 넣으면 서버 action=correct 가 근무집계를 고치고
+         打刻로그에 보정 메모를 남긴다(원래 打刻은 지우지 않는다). 합계는 수식이라 바로 따라온다.
+      3) 월별 마감표 [CSV 내려받기] — UTF-8 BOM, 일자별·직원별 기록과 월 합계.
+      4) 설정에 회사명·거점 저장(localStorage) → 마감표 위와 CSV·설정 QR에 반영.
   · v1.5.0: '월별 마감표'(月次出勤簿) 탭 — 서버 action=monthly 로 직원별 일자별 출근·퇴근·근무시간을 받아
             A4 출근부(서명·확인란 포함)로 보여 주고 PDF·인쇄한다. 평일/토·일/공휴일은 색과 「祝」로 구분.
             '설정'에 태블릿 설정 QR(새 기기 세팅용, PKLSET1: 전용 접두사).
@@ -50,6 +56,9 @@
   .qrthumb{width:56px;height:56px;background:#fff;border-radius:6px;display:block;image-rendering:pixelated}
   .pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;background:#213049;color:#bcd}
   .pill.off{background:#3a2126;color:#f6a}
+  .pill.issue{background:#4a2a12;color:#ffc07a;border:1px solid #7a4a1a}
+  .pill.hit{background:#4a2a12;color:#ffc07a}
+  .btn.fix{padding:2px 8px;font-size:11.5px;border-radius:6px;background:#1c2a44}
   .muted{color:var(--dim);font-size:13px}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .warn{background:#3a2a12;border:1px solid #6b4a12;color:#ffd9a0;padding:10px 12px;border-radius:10px;font-size:13px;margin-bottom:14px}
@@ -84,6 +93,22 @@
   .doc .sign .sig-line{border-bottom:1px solid #333;height:9mm;margin-bottom:1.5mm}
   .doc .sign .sig-date{font-size:7.5pt;color:#444}
   .doc .doc-note{font-size:7.4pt;color:#555;margin:3mm 0 0}
+  .doc .doc-org{font-size:10.5pt;font-weight:700;text-align:center;margin:0 0 1.5mm;letter-spacing:.06em}
+  .doc .doc-org .br{font-weight:600;font-size:9pt;color:#333;margin-left:2mm}
+  .doc .mt tr.issue td{background:#fff7ec}
+  .doc .mt tr.issue.hol td,.doc .mt tr.issue.sun td{background:#fdeeee}
+  .doc .mt .ib{display:inline-block;background:#ffe2c2;color:#8a3b00;border:1px solid #e0a06a;border-radius:2mm;
+    padding:0 1mm;margin-right:1mm;font-size:7pt;font-weight:700;line-height:1.4}
+  .doc .mt td.noprint{padding:0;text-align:center}
+  .doc .mt .fix{font-size:6.6pt;padding:0 1mm;border-radius:1mm;border:1px solid #aaa;background:#f4f4f4;color:#333;cursor:pointer;line-height:1.5}
+  /* 보정 창 */
+  #fix-bg{position:fixed;inset:0;background:rgba(5,8,14,.72);display:flex;align-items:center;justify-content:center;z-index:80}
+  #fix-bg.hidden{display:none}
+  #fix-bg .modal{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;width:min(520px,92vw);
+    display:flex;flex-direction:column;gap:8px}
+  #fix-bg h3{margin:0;font-size:16px}
+  #fix-bg input[type=text],#fix-bg input[type=datetime-local],#fix-bg select{background:#0c1526;border:1px solid var(--line);color:var(--fg);
+    padding:9px 11px;border-radius:9px;font-size:14px;width:100%;font-family:inherit}
   .page{background:#fff;color:#000;width:210mm;min-height:297mm;padding:10mm;display:grid;
     grid-template-columns:1fr 1fr;grid-template-rows:repeat(4,1fr);gap:6mm;box-shadow:0 4px 18px rgba(0,0,0,.4)}
   .emp-card{border:1px dashed #999;border-radius:4mm;padding:3mm;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:1.2mm;
@@ -108,6 +133,7 @@
     body.pm-monthly .doc{box-shadow:none;width:auto;min-height:274mm;padding:8mm 9mm;margin:0;
       page-break-after:always;break-after:page}
     body.pm-monthly .doc:last-child{page-break-after:auto;break-after:auto}
+    .doc .mt th.noprint,.doc .mt td.noprint{display:none !important}
     @page{size:A4 portrait;margin:0}
   }
 </style>
@@ -116,7 +142,7 @@
 <header>
   <h1>QR 출퇴근 — 관리자</h1>
   <span class="muted" id="hdr-sub"></span>
-  <span class="muted" style="font-size:12px;opacity:.75" id="ver-chip">v1.5.0 · 打刻はQRのみ</span>
+  <span class="muted" style="font-size:12px;opacity:.75" id="ver-chip">v1.6.0 · 打刻はQRのみ</span>
   <span class="sp"></span>
   <button class="btn primary" id="btn-print">인쇄 / PDF 저장</button>
 </header>
@@ -186,6 +212,7 @@
       <h2>오늘 현황 <span class="muted" id="today-sub"></span></h2>
       <div class="row">
         <label class="row muted" style="gap:6px">날짜 <input type="date" id="today-date"></label>
+        <label class="row muted" style="gap:6px">보기 <select id="today-filter" style="width:120px"><option value="">전체</option><option value="issue">이상만</option></select></label>
         <button class="btn primary" id="btn-today">불러오기 / 새로고침</button>
         <span class="muted" id="today-msg"></span>
       </div>
@@ -197,7 +224,7 @@
       <div class="row" id="today-counts" style="margin:10px 0"></div>
       <div style="overflow:auto">
         <table>
-          <thead><tr><th>사번</th><th>이름</th><th>출근</th><th>퇴근</th><th>상태</th></tr></thead>
+          <thead><tr><th>사번</th><th>이름</th><th>출근</th><th>퇴근</th><th>상태</th><th>이상</th><th class="noprint"></th></tr></thead>
           <tbody id="today-body"></tbody>
         </table>
       </div>
@@ -211,7 +238,9 @@
       <div class="row" style="margin-bottom:10px">
         <label class="row muted" style="gap:6px">연월 <input type="month" id="m-month" style="width:170px"></label>
         <label class="row muted" style="gap:6px">직원 <select id="m-emp" style="width:190px"><option value="">전체</option></select></label>
+        <label class="row muted" style="gap:6px">보기 <select id="m-filter" style="width:120px"><option value="">전체</option><option value="issue">이상만</option></select></label>
         <button class="btn primary" id="btn-monthly">불러오기</button>
+        <button class="btn" id="btn-csv-monthly">CSV 내려받기</button>
         <button class="btn" id="btn-print-monthly">인쇄 / PDF 저장</button>
         <span class="muted" id="monthly-msg"></span>
       </div>
@@ -288,6 +317,21 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <!-- ================= 설정 ================= -->
   <section id="tab-set">
     <div class="card">
+      <h2>회사명 · 거점 <span class="muted">마감표(月次出勤簿)·CSV에 들어감</span></h2>
+      <div class="grid">
+        <label class="f">회사명 <input type="text" id="s-company" placeholder="株式会社○○"></label>
+        <label class="f">거점(점포명) <input type="text" id="s-location" placeholder="○○店 / 本社"></label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn primary" id="btn-save-org">저장</button>
+        <span class="muted" id="org-msg"></span>
+      </div>
+      <p class="note">
+        여기 저장한 값은 이 브라우저(localStorage)에만 남고, <b>월별 마감표 위쪽</b>과 <b>CSV 첫줄</b>에 그대로 들어갑니다.
+        태블릿 대기화면에도 보이게 하려면 아래 <b>[설정 QR 만들기]</b>에 함께 넣습니다(QR에 선택 포함).
+      </p>
+    </div>
+    <div class="card">
       <h2>서버 연결</h2>
       <label class="f">Apps Script 웹앱 URL (/exec)
         <input type="url" id="s-url" placeholder="https://script.google.com/macros/s/.../exec">
@@ -336,6 +380,28 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     </div>
   </section>
 
+  <!-- ================= 보정 창 (v1.6) ================= -->
+  <div id="fix-bg" class="hidden">
+    <div class="modal">
+      <h3>근태 보정 <span class="muted">打刻の補正</span></h3>
+      <div class="muted" id="fix-who"></div>
+      <div class="grid">
+        <label class="f">구분 <select id="fix-kind"><option value="출근">출근 (出勤)</option><option value="퇴근">퇴근 (退勤)</option></select></label>
+        <label class="f">시각 <input type="datetime-local" id="fix-time"></label>
+      </div>
+      <label class="f">이유·메모 (시트에 남습니다) <input type="text" id="fix-memo" maxlength="120" placeholder="例: 退勤打刻忘れ"></label>
+      <div class="row" style="margin-top:6px">
+        <button class="btn primary" id="btn-fix-ok">적용</button>
+        <button class="btn" id="btn-fix-cancel">취소</button>
+        <span class="muted" id="fix-msg"></span>
+      </div>
+      <p class="note" style="margin:4px 0 0">
+        적용하면 <b>근무집계</b>의 출근/퇴근·근무시간이 고쳐지고, <b>打刻로그</b>에 보정 기록과 메모가 한 줄 남습니다.
+        원래 打刻 줄은 지우지 않으며, 급여 규정(휴게·잔업) 계산은 하지 않습니다.
+      </p>
+    </div>
+  </div>
+
   <!-- ================= 인쇄 영역 ================= -->
   <div class="card noprint" id="print-opts">
     <div class="row">
@@ -349,16 +415,19 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <div id="print-root"></div>
 </main>
 
-<script src="lib/qr-tc-core.js?v=1.5.0"></script>
+<script src="lib/qr-tc-core.js?v=1.6.0"></script>
 <script src="lib/qrcode-generator.js"></script>
 <script>
 (function () {
   'use strict';
-  var APP_VERSION = '1.5.0';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
-  var LSK = { roster: 'qrtc.roster', url: 'qrtc.url', key: 'qrtc.key' };
+  var APP_VERSION = '1.6.0';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
+  var LSK = { roster: 'qrtc.roster', url: 'qrtc.url', key: 'qrtc.key', company: 'qrtc.company', location: 'qrtc.location' };
   var roster = [];
   var editingId = null;
   var showPin = false;
+  var org = { company: '', location: '' };   // v1.6: 마감표·CSV·설정 QR에 쓰는 회사명·거점
+  var todayData = null;
+  var fixCtx = null;                         // v1.6: 보정 창에서 고치는 중인 대상
 
   var $ = function (id) { return document.getElementById(id); };
   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]; }); }
@@ -371,6 +440,22 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     roster = roster.map(QRTC.normalizeEmployee);
     $('s-url').value = localStorage.getItem(LSK.url) || '';
     $('s-key').value = localStorage.getItem(LSK.key) || '';
+    org.company = String(localStorage.getItem(LSK.company) || '').trim();
+    org.location = String(localStorage.getItem(LSK.location) || '').trim();
+    if ($('s-company')) { $('s-company').value = org.company; }
+    if ($('s-location')) { $('s-location').value = org.location; }
+  }
+
+  /** v1.6: 회사명·거점 저장 — 마감표·CSV·설정 QR에 바로 반영 */
+  function saveOrg() {
+    org.company = String($('s-company').value || '').trim().slice(0, 40);
+    org.location = String($('s-location').value || '').trim().slice(0, 40);
+    try {
+      localStorage.setItem(LSK.company, org.company);
+      localStorage.setItem(LSK.location, org.location);
+    } catch (e) {}
+    msg('org-msg', org.company || org.location ? '저장했습니다. 마감표·CSV에 반영됩니다.' : '비웠습니다.', 'ok');
+    if (monthlyData) { renderMonthly(monthlyData); }
   }
   function save() {
     try { localStorage.setItem(LSK.roster, JSON.stringify(roster)); }
@@ -580,6 +665,16 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       .then(function (r) { return r.text(); })
       .then(function (t) { return JSON.parse(t); });
   }
+
+  /** v1.6: 쓰기 요청(보정) — JSON 본문으로 POST. Apps Script는 text/plain 단순요청만 받는다 */
+  function apiPost(body) {
+    var url = (localStorage.getItem(LSK.url) || '').trim() || $('s-url').value.trim();
+    if (!/^https?:\/\//.test(url)) { return Promise.reject(new Error('URL 없음')); }
+    if (typeof fetch !== 'function') { return Promise.reject(new Error('fetch 없음')); }
+    return fetch(url, { method: 'POST', body: JSON.stringify(body || {}), redirect: 'follow' })
+      .then(function (r) { return r.text(); })
+      .then(function (t) { return JSON.parse(t); });
+  }
   function testConn() {
     msg('set-msg', '확인 중…');
     apiGet('action=health&t=' + Date.now()).then(function (j) {
@@ -610,7 +705,29 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     if (st === 'done') { return '<span class="pill ok">퇴근 완료</span>'; }
     return '<span class="pill off">미출근</span>';
   }
-  function loadToday() {
+
+  /* ---------------- v1.6: 보정·이상 기록 공통 ---------------- */
+  /** 이상 기록 배지 — 未退勤 / 退勤のみ / 長時間 만 (補記·複数回 등은 참고용) */
+  function issueBadges(issues) {
+    var list = (issues || []).filter(function (k) { return QRTC.isMainIssue(k); });
+    return list.map(function (k) { return '<span class="pill issue">' + esc(QRTC.issueLabel(k)) + '</span>'; }).join(' ');
+  }
+
+  /** [보정] 버튼 — data 속성으로 직원·날짜·힌트를 넘기고, 클릭은 위임으로 받는다 */
+  function fixBtn(empId, name, date, hint) {
+    return '<button class="btn fix" data-fix="1" data-emp="' + esc(empId) + '" data-name="' + esc(name || '') +
+      '" data-date="' + esc(date || '') + '" data-hint="' + esc(hint || '') + '">보정</button>';
+  }
+
+  /** 이벤트 대상에서 가장 가까운 [data-fix] 버튼 */
+  function closestFix(el) {
+    while (el && el !== document) {
+      if (el.getAttribute && el.getAttribute('data-fix')) { return el; }
+      el = el.parentNode;
+    }
+    return null;
+  }
+  function loadToday(suffix) {
     var key = apiKey();
     if (!key) { msg('today-msg', '설정 탭의 관리자 키를 넣으세요. (서버 스크립트 속성 ADMIN_KEY)', 'bad'); return; }
     var date = String($('today-date').value || '').trim();
@@ -620,26 +737,41 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         checkServerVersion(j);
         if (!j || !j.ok) { msg('today-msg', '실패: ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
         renderToday(j);
-        msg('today-msg', (j.date || '') + ' · 서버 시각 ' + (j.serverTimeJst || ''), 'ok');
+        msg('today-msg', (j.date || '') + ' · 서버 시각 ' + (j.serverTimeJst || '') + (suffix ? ' · ' + suffix : ''), 'ok');
       }).catch(function (e) { msg('today-msg', '실패: ' + (e && e.message ? e.message : e), 'bad'); });
   }
   function renderToday(j) {
+    todayData = j;
     var tb = $('today-body');
     tb.innerHTML = '';
     var c = j.counts || {};
+    var iss = c.issues || {};
+    var anomaly = Number(c.anomalyRows || 0);
     $('today-counts').innerHTML =
       '<span class="pill">근무 중 ' + (c.working || 0) + '</span>' +
       '<span class="pill">퇴근 완료 ' + (c.done || 0) + '</span>' +
       '<span class="pill off">미출근 ' + (c.absent || 0) + '</span>' +
-      '<span class="muted">打刻 ' + (c.punches || 0) + '건</span>';
-    (j.employees || []).forEach(function (e) {
+      '<span class="muted">打刻 ' + (c.punches || 0) + '건</span>' +
+      (anomaly
+        ? '<span class="pill issue">이상 ' + anomaly + '명 — 未退勤 ' + (iss.open || 0) + ' · 退勤のみ ' + (iss.orphan || 0) + ' · 長時間 ' + (iss.long || 0) + '</span>'
+        : '<span class="pill ok">이상 없음</span>');
+    var onlyIssue = String($('today-filter') && $('today-filter').value || '') === 'issue';
+    var list = (j.employees || []).filter(function (e) { return !onlyIssue || QRTC.dayIssues(e).length; });
+    if (!list.length) {
+      tb.innerHTML = '<tr><td colspan="7" class="muted">' + (onlyIssue ? '이상 기록이 없습니다.' : '표시할 직원이 없습니다.') + '</td></tr>';
+    }
+    list.forEach(function (e) {
+      var issues = QRTC.dayIssues(e);
+      var hint = issues.indexOf('open') >= 0 ? '퇴근' : (issues.indexOf('orphan') >= 0 ? '출근' : (e.status === 'working' ? '퇴근' : ''));
       var tr = document.createElement('tr');
       tr.innerHTML =
         '<td class="mono">' + esc(e.id) + '</td>' +
         '<td>' + esc(e.name) + '</td>' +
         '<td class="mono">' + esc(timeHm(e.firstIn)) + '</td>' +
         '<td class="mono">' + esc(timeHm(e.lastOut)) + '</td>' +
-        '<td>' + statusPill(e.status) + '</td>';
+        '<td>' + statusPill(e.status) + '</td>' +
+        '<td>' + (issueBadges(issues) || '<span class="muted">—</span>') + '</td>' +
+        '<td class="noprint">' + fixBtn(e.id, e.name, j.date, hint) + '</td>';
       tb.appendChild(tr);
     });
     $('today-sub').textContent = '(' + (j.date || '') + ')';
@@ -703,7 +835,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     var v = j && j.version;
     if (!QRTC.needsServerUpdate(v)) { el.style.display = 'none'; el.innerHTML = ''; return false; }
     el.style.display = '';
-    el.innerHTML = '서버(Code.gs) 버전이 <b>' + esc(v || '응답 없음') + '</b> 입니다 — 월별 마감표는 <b>v' + QRTC.SERVER_MIN_VERSION +
+    el.innerHTML = '서버(Code.gs) 버전이 <b>' + esc(v || '응답 없음') + '</b> 입니다 — 마감표·보정은 <b>v' + QRTC.SERVER_MIN_VERSION +
       '</b> 이상이 필요합니다. Apps Script에 새 <b>Code.gs</b>를 붙여넣고 <b>배포 관리 → 새 버전 배포</b>를 해 주세요.';
     return true;
   }
@@ -715,7 +847,6 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     var m = /^(\d{4})-(\d{2})$/.exec(String(month || ''));
     return m ? (m[1] + '年' + (+m[2]) + '月分') : String(month || '');
   }
-
   /** 직원 선택 칸 — 명부(브라우저) 순서. 이미 고른 값은 유지한다. */
   function monthEmpOptions(list) {
     var sel = $('m-emp');
@@ -731,7 +862,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     sel.value = seen[cur] ? cur : '';
   }
 
-  function loadMonthly() {
+  function loadMonthly(suffix) {
     if (!window.QRTC || typeof QRTC.monthlyRows !== 'function') {
       msg('monthly-msg', '이 페이지를 새로고침(Ctrl+F5)해 주세요 — 라이브러리 버전이 다릅니다.', 'bad'); return;
     }
@@ -747,8 +878,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         checkServerVersion(j);
         if (!j || !j.ok) { msg('monthly-msg', '실패: ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
         renderMonthly(j);
-        var t = j.totals || {};
-        msg('monthly-msg', (j.month || month) + ' · ' + (j.employees || []).length + '명 · 서버 시각 ' + (j.generatedJst || ''), 'ok');
+        msg('monthly-msg', (j.month || month) + ' · ' + (j.employees || []).length + '명 · 서버 시각 ' + (j.generatedJst || '') + (suffix ? ' · ' + suffix : ''), 'ok');
       }).catch(function (e) { msg('monthly-msg', '실패: ' + (e && e.message ? e.message : e), 'bad'); });
   }
 
@@ -756,19 +886,22 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     monthlyData = j;
     var root = $('monthly-root');
     root.innerHTML = '';
-    var list = (j && j.employees) || [];
+    var all = (j && j.employees) || [];
     var t = (j && j.totals) || {};
+    var an = QRTC.reportAnomalies(all);
     $('monthly-summary').innerHTML =
       '<span class="pill">' + esc(j.month || '') + '</span>' +
       '<span class="pill">' + (t.employees || 0) + '명</span>' +
       '<span class="pill">근무일 ' + (t.closedDays || 0) + '일</span>' +
       '<span class="pill">총 근무 ' + (QRTC.durationJa(t.minutes) || '0分') + ' (' + (t.hours || 0) + 'h)</span>' +
-      ((t.openDays || 0) ? '<span class="pill off">未退勤 ' + t.openDays + '일</span>' : '') +
+      (an.total
+        ? '<span class="pill issue">이상 ' + an.total + '일 — 未退勤 ' + an.open + ' · 退勤のみ ' + an.orphan + ' · 長時間 ' + an.long + '</span>'
+        : '<span class="pill ok">이상 없음</span>') +
       ((t.offlineDays || 0) ? '<span class="pill">補記 ' + t.offlineDays + '일</span>' : '');
     // 서버에만 있는 사번(브라우저 명부에 없음)도 선택할 수 있게 채워 둔다
     var known = {};
     Array.prototype.forEach.call($('m-emp').options, function (o) { if (o.value) { known[o.value] = true; } });
-    var extra = list.filter(function (e) { return e && e.id && !known[e.id]; });
+    var extra = all.filter(function (e) { return e && e.id && !known[e.id]; });
     if (extra.length) {
       var sel = $('m-emp'), cur = sel.value;
       extra.forEach(function (e) {
@@ -778,20 +911,35 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       });
       sel.value = cur;
     }
-    if (!list.length) {
+    if (!all.length) {
       root.innerHTML = '<p class="muted">이 달에 기록이 있는 직원이 없습니다. (연월·직원 선택을 확인하세요)</p>';
+      return;
+    }
+    var onlyIssue = String($('m-filter') && $('m-filter').value || '') === 'issue';
+    var list = onlyIssue ? all.filter(function (e) { return QRTC.employeeAnomalies(e).total > 0; }) : all;
+    if (!list.length) {
+      root.innerHTML = '<p class="muted">이 달에는 이상 기록(未退勤·退勤のみ·長時間)이 있는 직원이 없습니다.</p>';
       return;
     }
     list.forEach(function (emp) { root.appendChild(buildMonthlyDoc(j.month, emp)); });
   }
 
-  /** 한 사람분 月次出勤簿 (A4) */
+  /** 한 사람분 月次出勤簿 (A4) — v1.6: 회사명·거점·이상 배지·[보정] */
   function buildMonthlyDoc(month, emp) {
     var rows = QRTC.monthlyRows(month, (emp && emp.days) || []);
     var t = (emp && emp.totals) || {};
     var trs = rows.map(function (r) {
+      var issues = QRTC.dayIssues(r);
+      var main = issues.filter(function (k) { return QRTC.isMainIssue(k); });
       var cls = r.type === 'holiday' ? 'hol' : (r.type === 'sun' ? 'sun' : (r.type === 'sat' ? 'sat' : ''));
+      if (main.length) { cls += ' issue'; }
       if (!r.hasData && r.type === 'weekday') { cls += ' empty'; }
+      var badges = main.map(function (k) { return '<span class="ib">' + esc(QRTC.issueLabel(k)) + '</span>'; }).join('');
+      // 배지로 보여 준 이상 기록은 비고 글자에서 빼고, 나머지 사실(補記·複数回·打刻のみ·翌日)만 남긴다
+      var rest = String(r.note || '');
+      main.forEach(function (k) { rest = rest.split(QRTC.issueLabel(k)).join(''); });
+      rest = rest.replace(/\s*\/\s*(\/\s*)*/g, ' / ').replace(/^\s*\/\s*|\s*\/\s*$/g, '').trim();
+      var hint = issues.indexOf('open') >= 0 ? '퇴근' : (issues.indexOf('orphan') >= 0 ? '출근' : (r.hasData ? '퇴근' : '출근'));
       return '<tr class="' + cls + '">' +
         '<td>' + r.day + '</td>' +
         '<td>' + esc(r.weekdayJa) + '</td>' +
@@ -800,27 +948,32 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         '<td>' + esc(r.inText || '') + '</td>' +
         '<td>' + esc(r.outText || '') + '</td>' +
         '<td>' + esc(r.durationText || '') + '</td>' +
-        '<td class="l">' + esc(r.note || '') + '</td>' +
+        '<td class="l">' + badges + esc(rest) + '</td>' +
+        '<td class="noprint">' + fixBtn((emp && emp.id) || '', (emp && emp.name) || '', r.date, hint) + '</td>' +
         '</tr>';
     }).join('');
     var el = document.createElement('div');
     el.className = 'doc';
     el.setAttribute('data-emp', (emp && emp.id) || '');
     el.innerHTML =
+      ((org.company || org.location)
+        ? '<div class="doc-org">' + esc(org.company || '') + (org.location ? '<span class="br">' + esc(org.location) + '</span>' : '') + '</div>'
+        : '') +
       '<h2 class="doc-t">月 次 出 勤 簿</h2>' +
       '<table class="meta"><tbody>' +
       '<tr><th>社員番号</th><td>' + esc((emp && emp.id) || '') + '</td><th>氏名</th><td>' + esc((emp && emp.name) || '') + '</td></tr>' +
-      '<tr><th>対象年月</th><td>' + esc(monthTitleJa(month)) + '</td><th>拠点</th><td></td></tr>' +
+      '<tr><th>対象年月</th><td>' + esc(monthTitleJa(month)) + '</td><th>拠点</th><td>' + esc(org.location || '') + '</td></tr>' +
       '</tbody></table>' +
       '<table class="mt"><thead><tr>' +
       '<th style="width:8mm">日</th><th style="width:8mm">曜</th><th style="width:10mm">区分</th>' +
       '<th style="width:26mm">祝日</th><th style="width:15mm">出勤</th><th style="width:15mm">退勤</th>' +
-      '<th style="width:18mm">勤務時間</th><th>備考</th></tr></thead><tbody>' +
+      '<th style="width:18mm">勤務時間</th><th>備考</th><th class="noprint" style="width:11mm">補正</th></tr></thead><tbody>' +
       trs +
       '<tr class="total"><td colspan="4" style="text-align:left;padding-left:1.4mm">勤務日数 ' + (t.closedDays || 0) + '日 / 総勤務時間</td>' +
       '<td colspan="2">' + esc(QRTC.durationJa(t.minutes) || '0分') + '</td>' +
       '<td>' + (t.hours || 0) + 'h</td>' +
-      '<td class="l">' + ((t.openDays || 0) ? ('未退勤 ' + t.openDays + '日') : '') + '</td></tr>' +
+      '<td class="l">' + ((t.openDays || 0) ? ('未退勤 ' + t.openDays + '日') : '') + '</td>' +
+      '<td class="noprint"></td></tr>' +
       '</tbody></table>' +
       '<div class="sign">' +
       '<div class="box"><div class="lab">本人確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
@@ -828,6 +981,21 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       '</div>' +
       '<p class="doc-note">※ QR 打刻記録（出勤・退勤・勤務時間）をもとに作成。休憩時間・残業代・有給などの社内規程による計算は含みません。</p>';
     return el;
+  }
+
+  /* ---------------- v1.6: 마감표 CSV ---------------- */
+  function downloadMonthlyCsv() {
+    if (!monthlyData || !((monthlyData.employees || []).length)) {
+      msg('monthly-msg', '먼저 [불러오기]로 마감표를 만드세요.', 'bad'); return;
+    }
+    if (typeof QRTC.monthlyCsv !== 'function') { msg('monthly-msg', '이 페이지를 새로고침(Ctrl+F5)해 주세요 — 라이브러리 버전이 다릅니다.', 'bad'); return; }
+    var month = monthlyData.month || String($('m-month').value || '');
+    var csv = QRTC.monthlyCsv(month, monthlyData.employees, {
+      company: org.company, location: org.location, generated: monthlyData.generatedJst || ''
+    });
+    if (download('月次出勤簿_' + month + '.csv', csv)) {
+      msg('monthly-msg', 'CSV를 내려받았습니다 (' + month + ' · 엑셀 호환 UTF-8 BOM).', 'ok');
+    }
   }
 
   function printMonthly() {
@@ -844,6 +1012,58 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   }
   window.addEventListener('afterprint', function () { document.body.classList.remove('pm-monthly'); });
 
+  /* ---------------- v1.6: 근태 보정 창 ---------------- */
+  function openFix(empId, name, date, hint) {
+    if (!empId) { return; }
+    fixCtx = { empId: empId, name: name || '', date: date || '' };
+    $('fix-who').textContent = (name || '') + ' (' + empId + ')' + (date ? ' · ' + date : '');
+    $('fix-kind').value = (hint === '출근') ? '출근' : '퇴근';
+    $('fix-time').value = (date || QRTC.formatJstDateTime(new Date()).slice(0, 10)) +
+      'T' + ($('fix-kind').value === '출근' ? '09:00' : '18:00');
+    $('fix-memo').value = '';
+    msg('fix-msg', '');
+    $('fix-bg').classList.remove('hidden');
+    setTimeout(function () { try { $('fix-time').focus(); } catch (e) {} }, 50);
+  }
+
+  function closeFix() {
+    $('fix-bg').classList.add('hidden');
+    fixCtx = null;
+  }
+
+  /** 구분이 바뀌면 기본 시각도 바꿔 준다 (관리자가 직접 고칠 수 있음) */
+  function fixKindChanged() {
+    var t = String($('fix-time').value || '');
+    var day = t.slice(0, 10) || QRTC.formatJstDateTime(new Date()).slice(0, 10);
+    $('fix-time').value = day + 'T' + ($('fix-kind').value === '출근' ? '09:00' : '18:00');
+  }
+
+  function submitFix() {
+    if (!fixCtx) { return; }
+    var key = apiKey();
+    if (!key) { msg('fix-msg', '설정 탭의 관리자 키를 넣으세요. (서버 스크립트 속성 ADMIN_KEY)', 'bad'); return; }
+    var kind = $('fix-kind').value === '출근' ? '출근' : '퇴근';
+    var raw = String($('fix-time').value || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(raw)) { msg('fix-msg', '시각을 넣으세요 (예: 2026-12-15 18:30).', 'bad'); return; }
+    var time = raw.replace('T', ' ').slice(0, 16);
+    var memo = String($('fix-memo').value || '').trim();
+    var target = fixCtx.empId, targetName = fixCtx.name;
+    msg('fix-msg', '적용 중…');
+    apiPost({ action: 'correct', key: key, empId: target, kind: kind, time: time, memo: memo })
+      .then(function (j) {
+        checkServerVersion(j);
+        if (!j || !j.ok) { msg('fix-msg', '실패: ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
+        var text = (j.name || targetName || target) + ' ' + String(j.timeJst || time).slice(11, 16) + ' ' + j.kind + ' 보정' +
+          (j.workMinutes == null ? '' : ' · 근무 ' + (QRTC.durationJa(j.workMinutes) || '')) +
+          (j.action === 'append' ? ' (새 줄 추가)' : '');
+        if (j.warnings && j.warnings.length) { text += ' — ' + j.warnings[0]; }
+        var onMonthly = $('tab-monthly').classList.contains('on');
+        closeFix();
+        if (onMonthly) { loadMonthly(text); } else { loadToday(text); }
+      })
+      .catch(function (e) { msg('fix-msg', '실패: ' + (e && e.message ? e.message : e), 'bad'); });
+  }
+
   /* ---------------- 태블릿 설정 QR (v1.5) ---------------- */
   function renderSetupQr() {
     if (typeof QRTC.makeSetupPayload !== 'function') {
@@ -851,7 +1071,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     }
     var url = String(localStorage.getItem(LSK.url) || '').trim() || String($('s-url').value || '').trim();
     if (!url) { msg('setup-qr-msg', '먼저 위 칸에 /exec URL을 넣고 [저장]을 눌러 주세요.', 'bad'); $('setup-qr-wrap').style.display = 'none'; return; }
-    var payload = QRTC.makeSetupPayload(url);
+    var payload = QRTC.makeSetupPayload(url, { company: org.company, location: org.location });
     if (!payload) { msg('setup-qr-msg', 'URL 형식이 아닙니다 (https://…/exec).', 'bad'); $('setup-qr-wrap').style.display = 'none'; return; }
     $('setup-qr-img').src = qrUrl(payload, 520);
     $('setup-qr-text').textContent = payload;
@@ -980,6 +1200,28 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   $('btn-diff').addEventListener('click', diffRoster);
   $('btn-monthly').addEventListener('click', loadMonthly);
   $('btn-print-monthly').addEventListener('click', printMonthly);
+  $('btn-csv-monthly').addEventListener('click', downloadMonthlyCsv);
+  $('btn-save-org').addEventListener('click', saveOrg);
+  $('today-filter').addEventListener('change', function () { if (todayData) { renderToday(todayData); } });
+  $('m-filter').addEventListener('change', function () { if (monthlyData) { renderMonthly(monthlyData); } });
+  $('btn-fix-ok').addEventListener('click', submitFix);
+  $('btn-fix-cancel').addEventListener('click', closeFix);
+  $('fix-kind').addEventListener('change', fixKindChanged);
+  $('fix-bg').addEventListener('click', function (ev) { if (ev.target === $('fix-bg')) { closeFix(); } });
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && fixCtx) { closeFix(); } });
+  // [보정] 버튼은 표를 그릴 때마다 새로 생기므로, 표에서 클릭을 받아 처리한다
+  $('monthly-root').addEventListener('click', function (ev) {
+    var b = closestFix(ev.target);
+    if (!b) { return; }
+    ev.preventDefault();
+    openFix(b.getAttribute('data-emp'), b.getAttribute('data-name'), b.getAttribute('data-date'), b.getAttribute('data-hint'));
+  });
+  $('today-body').addEventListener('click', function (ev) {
+    var b = closestFix(ev.target);
+    if (!b) { return; }
+    ev.preventDefault();
+    openFix(b.getAttribute('data-emp'), b.getAttribute('data-name'), b.getAttribute('data-date'), b.getAttribute('data-hint'));
+  });
   $('btn-setup-qr').addEventListener('click', renderSetupQr);
   $('btn-copy-setup-link').addEventListener('click', copySetupLink);
 

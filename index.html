@@ -8,11 +8,16 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>QR 打刻 / QR 출퇴근</title>
 <!--
-  index.html — 태블릿 키오스크 화면  v1.5.0
+  index.html — 태블릿 키오스크 화면  v1.6.0
   · 서버: Code.gs (Google Apps Script) — 설정 화면에서 /exec URL 입력
   · 라이브러리: lib/qr-tc-core.js (공통 로직), lib/jsQR.js (QR 인식, 오프라인 동작)
   · 앱 설치 불필요. 브라우저 전체화면(키오스크)으로 띄워 쓴다.
   · v1.1.0: 직원 PIN 입력 화면과 스냅숏 사진 촬영을 없앴다. QR을 비추면 바로 打刻.
+  · v1.6.0: 打刻 효과음 — 오디오 파일 없이 Web Audio 로 만든다.
+      출근=2음 상행, 퇴근=2음 하행, 오프라인 저장=부드러운 2음, 오류=낮은 2음.
+      대기화면 왼쪽 아래 칩과 ⚙ 설정에서 소리를 끄고 켤 수 있다(기기별 localStorage 기억, 기본 켜짐).
+      태블릿 브라우저는 사용자 제스처 전에는 소리를 막으므로 화면을 처음 터치할 때 오디오를 깨운다.
+      설정 QR로 회사명·거점을 함께 받으면 대기화면 위에 작게 보여 준다.
   · v1.5.0: 새 태블릿 세팅을 간단하게 — 관리 설정에 「설정 QR 읽기」를 더했다.
       관리 PC(admin.html 설정 탭)가 보여 주는 설정 QR(PKLSET1:…)이나 설정 링크(index.html?cfg=…)로
       /exec 주소가 한 번에 들어간다. 적용 전에 새 주소를 보여 주고 확인을 받으며,
@@ -51,6 +56,8 @@
   /* ---------- 대기 화면 ---------- */
   #scr-idle{background:radial-gradient(120% 90% at 50% 0%,#16233c 0%,#0b1220 60%,#080e18 100%);cursor:pointer;justify-content:center;}
   #scr-idle .brand{font-size:3.2vmin;letter-spacing:.35em;color:var(--dim);text-transform:uppercase;}
+  #i-company{font-size:2.6vmin;color:#5f7290;letter-spacing:.08em;}
+  #i-company:empty{display:none;}
   #clock{font-size:26vmin;line-height:.92;font-variant-numeric:tabular-nums;font-weight:600;letter-spacing:-.02em;
     text-shadow:0 0 6vmin rgba(51,214,159,.18);}
   #clock small{font-size:9vmin;color:var(--dim);margin-left:1vmin;}
@@ -72,6 +79,8 @@
   .chip.warn{background:#3a2a12;border-color:#6b4a12;color:#ffd9a0;}
   .chip.queue{background:#2b2410;border-color:#6b5712;color:#ffd274;font-weight:700;}
   .chip.today{color:#7c8ba4;}
+  .chip.sound{color:#9fb0c8;cursor:pointer;}
+  .chip.sound.off{color:#71809a;border-style:dashed;}
   #today-chip:empty,#wake-chip.hidden,#queue-chip.hidden{display:none;}
 
   /* ---------- 스캔 화면 ---------- */
@@ -154,12 +163,14 @@
   <section id="scr-idle" class="screen on">
     <div id="cfg-warn" class="hidden"></div>
     <div class="brand" id="i-brand">QR 打刻</div>
+    <div id="i-company"></div>
     <div id="clock">--:--</div>
     <div id="date"></div>
     <div class="tap-hint" id="i-tap">画面をタッチ</div>
     <div class="corner" id="net-wrap"><span id="dot"></span><span id="net-txt">--</span></div>
     <div id="idle-chips">
       <button class="chip queue hidden" id="queue-chip" aria-label="resend queue"></button>
+      <button class="chip sound" id="sound-chip" aria-label="sound on/off">🔊</button>
       <span class="chip warn hidden" id="wake-chip"></span>
       <span class="chip today" id="today-chip"></span>
     </div>
@@ -221,6 +232,9 @@
       <div class="set-row">
         <button id="btn-flush-now">未送信を今すぐ送信</button>
       </div>
+      <div class="set-row">
+        <button id="btn-sound">音を消す</button>
+      </div>
       <div class="set-status" id="queue-status"></div>
       <div>
         <label for="set-pw" id="i-pw">管理パスワード変更</label>
@@ -248,7 +262,7 @@
   </div>
 </div>
 
-<script src="lib/qr-tc-core.js?v=1.5.0"></script>
+<script src="lib/qr-tc-core.js?v=1.6.0"></script>
 <script src="lib/jsQR.js"></script>
 <script>
 (function () {
@@ -328,7 +342,8 @@
       saved: '保存しました',
       pwChanged: 'パスワードを変更しました',
       cfgWarn: '設定が未完了です：管理設定(⚙)でURLを入れてください',
-      netOk: '接続OK', netBad: 'オフライン'
+      netOk: '接続OK', netBad: 'オフライン',
+      soundOn: '🔊 音あり', soundOff: '🔇 消音', soundMute: '音を消す', soundUnmute: '音を出す'
     },
     ko: {
       brand: 'QR 출퇴근',
@@ -400,11 +415,12 @@
       saved: '저장했습니다',
       pwChanged: '비밀번호를 변경했습니다',
       cfgWarn: '설정 미완료: 관리 설정(⚙)에서 URL을 입력하세요',
-      netOk: '연결 OK', netBad: '오프라인'
+      netOk: '연결 OK', netBad: '오프라인',
+      soundOn: '🔊 소리 켜짐', soundOff: '🔇 음소거', soundMute: '음소거로', soundUnmute: '소리 켜기'
     }
   };
 
-  var LSK = { url: 'qrtc.url', lang: 'qrtc.lang', pw: 'qrtc.adminPw', cam: 'qrtc.cam', queue: 'qrtc.queue' };
+  var LSK = { url: 'qrtc.url', lang: 'qrtc.lang', pw: 'qrtc.adminPw', cam: 'qrtc.cam', queue: 'qrtc.queue', sound: 'qrtc.sound', company: 'qrtc.company', location: 'qrtc.location' };
   var DEFAULT_PW = '0000';
   var IDLE_TIMEOUT_MS = 90000;     // 스캔 화면 자동 복귀
   var RESULT_MS = 3000;            // 결과 화면 유지
@@ -432,6 +448,9 @@
     retryMode: 'scan',
     scanMode: 'punch',      // 'punch' | 'setup' (설정 QR 읽기)
     pendingSetup: null,     // 설정 링크(?cfg=)로 받은 설정 — 관리 비밀번호 뒤에 적용
+    sound: true,            // v1.6: 打刻 효과음 (기본 켜짐)
+    company: '',            // v1.6: 설정 QR로 받은 회사명·거점 (대기화면 표시)
+    location: '',
     lastActive: Date.now(),
     wakeState: ''
   };
@@ -458,6 +477,9 @@
   function loadConfig() {
     S.url = lsGet(LSK.url, '');
     S.lang = lsGet(LSK.lang, 'ja') === 'ko' ? 'ko' : 'ja';
+    S.sound = lsGet(LSK.sound, 'on') !== 'off';
+    S.company = lsGet(LSK.company, '');
+    S.location = lsGet(LSK.location, '');
     cam.deviceId = lsGet(LSK.cam, '');
   }
 
@@ -490,6 +512,9 @@
   function applyLang() {
     document.documentElement.lang = S.lang === 'ko' ? 'ko' : 'ja';
     $('i-brand').textContent = T('brand');
+    var co = $('i-company');
+    if (co) { co.textContent = [S.company, S.location].filter(function (x) { return !!x; }).join(' · '); }
+    renderSound();
     $('i-tap').textContent = T('tap');
     $('i-scan-title').textContent = T('scanTitle');
     $('i-scan-hint').textContent = T('scanHint');
@@ -873,7 +898,7 @@
     if (cam.raf) { cancelAnimationFrame(cam.raf); cam.raf = 0; }
     stopCamera();
     stopCamWatch();
-    beep(880, 0.06);
+    if (S.sound) { beep(880, 0.06); }        // QR을 읽었다는 짧은 신호 (음소거면 생략)
     sendPunch(token);
   }
 
@@ -968,7 +993,7 @@
     S.retryMode = 'scan';
     restartBar();
     show('result');
-    beep(kind === 'in' ? 1046 : 784, 0.12);
+    playSound(kind === 'in' ? 'in' : 'out');
     scheduleIdle(RESULT_MS);
   }
 
@@ -984,7 +1009,7 @@
     S.retryMode = 'scan';
     restartBar();
     show('result');
-    beep(520, 0.12);
+    playSound('dup');
     scheduleIdle(RESULT_MS);
   }
 
@@ -1001,7 +1026,7 @@
     $('r-bar').classList.add('hidden');
     S.retryMode = 'flush';
     show('result');
-    beep(660, 0.1);
+    playSound('offline');
     scheduleIdle(6000);
   }
 
@@ -1017,7 +1042,7 @@
     else { $('r-actions').classList.add('hidden'); }
     S.retryMode = 'scan';
     show('result');
-    beep(240, 0.2);
+    playSound('error');
     scheduleIdle(retryable ? 20000 : 6000);
   }
 
@@ -1121,19 +1146,87 @@
    * 소리 (실패해도 무시)
    * ============================================================ */
   var actx = null;
-  function beep(freq, dur) {
+  function audioCtx() {
     try {
       var AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) { return; }
+      if (!AC) { return null; }
       if (!actx) { actx = new AC(); }
-      var o = actx.createOscillator(), g = actx.createGain();
-      o.type = 'sine'; o.frequency.value = freq;
-      g.gain.value = 0.06;
-      o.connect(g); g.connect(actx.destination);
-      o.start();
-      o.stop(actx.currentTime + (dur || 0.08));
+      return actx;
+    } catch (e) { return null; }
+  }
+
+  /**
+   * v1.6: 사용자 제스처에서 오디오를 깨운다.
+   * 태블릿·모바일 브라우저는 화면을 누르기 전에는 소리를 막는다(AudioContext가 suspended).
+   * 첫 터치·클릭 때 resume 하고 무음 버퍼를 한 번 흘려 보낸다.
+   */
+  function unlockAudio() {
+    var c = audioCtx();
+    if (!c) { return false; }
+    try {
+      if (c.state === 'suspended' && c.resume) {
+        var p = c.resume();
+        if (p && p.catch) { p.catch(function () {}); }
+      }
+    } catch (e) {}
+    try {
+      var b = c.createBuffer(1, 1, 22050), s = c.createBufferSource();
+      s.buffer = b; s.connect(c.destination); s.start(0);
+    } catch (e2) {}
+    return true;
+  }
+
+  /** 한 음 — 끝을 부드럽게 줄여 '똑' 소리가 나지 않게 */
+  function tone(freq, dur, at, type, gain) {
+    var c = audioCtx();
+    if (!c) { return; }
+    try {
+      var t0 = c.currentTime + (at || 0);
+      var d = dur || 0.1;
+      var o = c.createOscillator(), g = c.createGain();
+      o.type = type || 'sine';
+      o.frequency.setValueAtTime(freq, t0);
+      var vol = (gain == null ? 0.06 : gain);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(vol, t0 + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + d);
+      o.connect(g); g.connect(c.destination);
+      o.start(t0); o.stop(t0 + d + 0.02);
     } catch (e) {}
   }
+
+  function beep(freq, dur) { tone(freq, dur, 0, 'sine', 0.06); }
+
+  /** v1.6: 打刻 효과음 — 소리가 꺼져 있으면 아무것도 하지 않는다 (in/out/offline/dup/error) */
+  function playSound(name) {
+    if (!S.sound) { return false; }
+    if (typeof QRTC.soundCues !== 'function') { beep(name === 'error' ? 240 : 880, 0.12); return false; }
+    var cues = QRTC.soundCues(name);
+    if (!cues.length) { return false; }
+    for (var i = 0; i < cues.length; i++) { tone(cues[i].f, cues[i].d, cues[i].at, cues[i].type, cues[i].g); }
+    return true;
+  }
+
+  /** 대기화면 칩·설정 버튼의 소리 표기 */
+  function renderSound() {
+    var chip = $('sound-chip'), btn = $('btn-sound');
+    if (chip) {
+      chip.textContent = S.sound ? T('soundOn') : T('soundOff');
+      chip.classList.toggle('off', !S.sound);
+      chip.setAttribute('aria-pressed', S.sound ? 'true' : 'false');
+    }
+    if (btn) { btn.textContent = S.sound ? T('soundMute') : T('soundUnmute'); }
+  }
+
+  /** 소리 켜기/끄기 — 기기별로 localStorage 에 기억한다 (기본 켜짐) */
+  function setSound(on, quiet) {
+    S.sound = !!on;
+    lsSet(LSK.sound, S.sound ? 'on' : 'off');
+    renderSound();
+    if (S.sound && !quiet) { unlockAudio(); playSound('in'); }
+    return S.sound;
+  }
+  function toggleSound() { return setSound(!S.sound); }
 
   /* ============================================================
    * 화면 꺼짐 방지 (Wake Lock) — 풀리면 다시 잡고, 안 되면 안내
@@ -1253,7 +1346,11 @@
     S.url = cfg.url;
     $('set-url').value = cfg.url;
     lsSet(LSK.url, cfg.url);
-    if (cfg.lang) { S.lang = cfg.lang; lsSet(LSK.lang, S.lang); applyLang(); }
+    if (cfg.lang) { S.lang = cfg.lang; lsSet(LSK.lang, S.lang); }
+    // v1.6: 회사명·거점이 함께 왔을 때만 바꾸고, 안 왔으면 기존 값을 그대로 둔다
+    if (cfg.company) { S.company = cfg.company; lsSet(LSK.company, S.company); }
+    if (cfg.location) { S.location = cfg.location; lsSet(LSK.location, S.location); }
+    applyLang();
     updateCfgWarn();
     $('set-status').textContent = T('setupApplied', { u: cfg.url });
     checkHealth(true);      // 연결 확인은 하되 방금 쓴 '적용했습니다'를 덮어쓰지 않는다
@@ -1317,11 +1414,20 @@
    * ============================================================ */
   function bind() {
     $('scr-idle').addEventListener('click', function (ev) {
-      if (ev.target && (ev.target.id === 'btn-gear' || ev.target.id === 'queue-chip')) { return; }
+      if (ev.target && (ev.target.id === 'btn-gear' || ev.target.id === 'queue-chip' || ev.target.id === 'sound-chip')) { return; }
+      unlockAudio();
       goFullscreen();
       keepAwake();
       beginScan();
     });
+    $('sound-chip').addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      unlockAudio();
+      toggleSound();
+    });
+    $('btn-sound').addEventListener('click', function () { toggleSound(); });
+    // 첫 터치에서 오디오 잠금을 해제 (모바일·태블릿 자동재생 정책)
+    document.addEventListener('pointerdown', function () { unlockAudio(); }, { once: true });
     $('btn-gear').addEventListener('click', function (ev) { ev.stopPropagation(); openGate(); });
     $('queue-chip').addEventListener('click', function (ev) {
       ev.stopPropagation();
@@ -1368,7 +1474,9 @@
     $('btn-reset').addEventListener('click', function () {
       if (!window.confirm(T('resetConfirm'))) { return; }
       lsDel(LSK.url); lsDel(LSK.lang); lsDel(LSK.pw); lsDel(LSK.cam); lsDel(LSK.queue);
+      lsDel(LSK.sound); lsDel(LSK.company); lsDel(LSK.location);
       S.url = ''; S.lang = 'ja'; cam.deviceId = ''; S.queue = [];
+      S.sound = true; S.company = ''; S.location = '';
       $('set-url').value = ''; $('set-lang').value = 'ja'; $('set-pw').value = '';
       applyLang();
       $('set-status').textContent = T('saved');

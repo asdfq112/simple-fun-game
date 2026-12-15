@@ -1,6 +1,6 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.5.0
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.6.0
  * ============================================================
  *  구성
  *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계" / "월별 합계" / "연도별 합계"
@@ -13,6 +13,18 @@
  *   3) 편집기에서 setup() 한 번 실행 → 탭·머리글·샘플 5명·서식 준비
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
+ *
+ *  v1.6.0 변경 (지윤 님 요청: 효과음 · 근태 보정 · CSV · 회사명)
+ *   1. action=correct (관리자 키 필요, POST) — 관리자 근태 보정.
+ *      빠진 출근·퇴근을 넣거나 시각을 고친다. 근무집계 그 줄을 고치고(없으면 새 줄),
+ *      打刻로그에 보정 기록을 1줄 더하며 '일시' 칸 메모에 이유를 남긴다.
+ *      합계(직원별·월별·연도별)는 수식이라 근무집계가 고쳐지면 그대로 따라온다(새 달·해면 기간 줄 생성).
+ *   2. 이상 기록 표시 — 未退勤(퇴근 없음) · 退勤のみ(출근 없이 퇴근) · 長時間(12시간 이상).
+ *      today·monthly 응답의 직원/날짜에 issues 배열을 더했다(기존 칸 그대로 → 하위 호환).
+ *      규정 판단이 아니라 '기록이 온전한가'만 본다.
+ *   3. sendMissingOutAlert — 전날 미퇴근자를 모아 ALERT_TO 로 요약 메일. 시트 메뉴/트리거로 실행.
+ *      createMissingOutTrigger 로 매일 09:00(JST) 자동 실행을 걸 수 있다(기본은 수동).
+ *   4. 효과음·CSV·회사명은 화면 쪽(index.html·admin.html·qr-tc-core.js)에서 처리한다. 시트 구조는 그대로.
  *
  *  v1.5.0 변경 (지윤 님 요청: "월별 마감표" — 승인된 기능)
  *   1. action=monthly (관리자 키 필요) — 연월(2026-12)과 직원(선택)을 받아
@@ -100,8 +112,10 @@ var CFG = {
   PIN_LOCK_SEC: 300,               // 잠금 5분
   OFFLINE_MAX_AGE_MIN: 4320,       // v1.4: 오프라인 補記로 받아 주는 최대 과거(분) = 3일
   OFFLINE_FUTURE_MIN: 10,          // v1.4: 태블릿 시계가 앞서 있어도 받아 주는 한도(분)
+  LONG_SHIFT_MIN: 720,             // v1.6: 이 시간(분) 이상 한 줄은 '長時間' 으로 표시 (사실 표시만, 규정 아님)
+  ALERT_TO: '',                    // v1.6: 미퇴근 알림 받을 주소. 비우면 "스크립트 속성 ALERT_TO"
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
-  VERSION: '1.5.0'
+  VERSION: '1.6.0'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
@@ -246,19 +260,49 @@ function parseOfflineAt_(v, nowMs, cfg) {
 }
 
 /**
+ * 하루치 직원 요약에 붙는 이상 표시 (v1.6) — 순수 함수.
+ *   open   未退勤 : 출근만 있고 퇴근이 없다 (지난 날짜). 오늘 근무 중은 정상이라 넣지 않는다.
+ *   orphan 退勤のみ : 출근 없이 퇴근만 있다.
+ *   long   長時間 : 출근~퇴근(또는 지금)이 LONG_SHIFT_MIN(기본 720분=12시간) 이상.
+ * 회사 규정(휴게·잔업) 판단은 하지 않는다 — 기록이 온전한지만 본다.
+ */
+function dayIssuesFor_(s, day, todayStr, nowMs, cfg) {
+  cfg = cfg || CFG;
+  var out = [];
+  if (!s || !s.count) { return out; }
+  var longMin = Number(cfg.LONG_SHIFT_MIN || 720);
+  var firstMs = s.firstIn ? parseJst_(s.firstIn) : NaN;
+  var lastMs = s.lastOut ? parseJst_(s.lastOut) : NaN;
+  if (s.firstIn && !s.lastOut) {
+    if (day && todayStr && day < todayStr) { out.push('open'); }
+    else if (isFinite(firstMs) && (nowMs - firstMs) >= longMin * 60000) { out.push('long'); }
+    return out;
+  }
+  if (!s.firstIn && s.lastOut) { out.push('orphan'); }
+  if (isFinite(firstMs) && isFinite(lastMs) && (lastMs - firstMs) >= longMin * 60000) { out.push('long'); }
+  return out;
+}
+
+/**
  * 하루치 직원별 출퇴근 요약 — 순수 함수 (시트 없이 테스트). (v1.4, action=today / health)
  *   logRows : 打刻로그 데이터 행 [['일시(JST)','사번','이름','구분'], ...]
  *   dateStr : '2026-12-15'
  *   empList : 직원 시트 ['사번','이름'] (미출근자도 표에 나오게 하려고 받는다)
- * 반환: { date, employees:[{id,name,firstIn,lastOut,lastKind,count,status}], counts:{total,working,done,absent,punches} }
+ *   nowMs   : (선택) 지금 시각 — 오늘 근무 중인 사람의 장시간 판정에 쓴다. 없으면 Date.now()
+ * 반환: { date, employees:[{id,name,firstIn,lastOut,lastKind,count,status,issues}], counts:{...,issues,anomalyRows} }
  *   status: 'working'(마지막 기록이 출근) | 'done'(퇴근으로 끝남) | 'absent'(그날 기록 없음)
+ *   issues: v1.6 — ['open'|'orphan'|'long'] (없으면 [])
  */
-function summarizeDay_(logRows, dateStr, empList) {
+function summarizeDay_(logRows, dateStr, empList, nowMs) {
   var day = String(dateStr == null ? '' : dateStr).trim();
+  var now = Number(nowMs);
+  if (!isFinite(now)) { now = Date.now(); }
+  var todayStr = formatJst_(now).slice(0, 10);
   var map = {}, order = [];
   function slot(id, name) {
     if (!map[id]) {
-      map[id] = { id: id, name: name || '', firstIn: '', lastOut: '', lastKind: '', lastMs: -1, count: 0, status: 'absent' };
+      map[id] = { id: id, name: name || '', firstIn: '', lastOut: '', firstKind: '', lastKind: '',
+        firstMs: -1, lastMs: -1, count: 0, status: 'absent', issues: [] };
       order.push(id);
     }
     return map[id];
@@ -285,20 +329,34 @@ function summarizeDay_(logRows, dateStr, empList) {
       if (kind === '출근' && !s.firstIn) { s.firstIn = t; }
       if (kind === '퇴근') { s.lastOut = t; }
       // 마지막 기록은 '시간이 가장 늦은 것'으로 본다(오프라인 補記가 뒤늦게 들어와도 순서가 안 뒤집히게)
-      if (isFinite(ms)) { if (ms >= s.lastMs) { s.lastMs = ms; s.lastKind = kind; } }
-      else { s.lastKind = kind; }
+      if (isFinite(ms)) {
+        if (s.firstMs < 0 || ms < s.firstMs) { s.firstMs = ms; s.firstKind = kind; }
+        if (ms >= s.lastMs) { s.lastMs = ms; s.lastKind = kind; }
+      } else {
+        s.lastKind = kind;
+        if (!s.firstKind) { s.firstKind = kind; }
+      }
     }
   }
   var out = [];
   for (var k = 0; k < order.length; k++) {
     var slotv = map[order[k]];
     slotv.status = !slotv.count ? 'absent' : (slotv.lastKind === '출근' ? 'working' : 'done');
+    slotv.issues = dayIssuesFor_(slotv, day, todayStr, now, CFG);
     out.push(slotv);
   }
-  var counts = { total: out.length, working: 0, done: 0, absent: 0, punches: 0 };
+  var counts = { total: out.length, working: 0, done: 0, absent: 0, punches: 0,
+    issues: { open: 0, orphan: 0, long: 0 }, anomalyRows: 0 };
   for (var m = 0; m < out.length; m++) {
     counts[out[m].status] = (counts[out[m].status] || 0) + 1;
     counts.punches += out[m].count;
+    var flagged = false;
+    for (var q = 0; q < out[m].issues.length; q++) {
+      var key = out[m].issues[q];
+      if (counts.issues[key] != null) { counts.issues[key]++; }
+      flagged = true;
+    }
+    if (flagged) { counts.anomalyRows++; }
   }
   return { date: day, employees: out, counts: counts };
 }
@@ -547,7 +605,7 @@ function hmOf_(v) {
  */
 function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
   var want = parseMonth_(month);
-  var out = { month: want, employees: [], totals: { employees: 0, daysWorked: 0, closedDays: 0, minutes: 0, hours: 0, openDays: 0, offlineDays: 0 } };
+  var out = { month: want, employees: [], totals: { employees: 0, daysWorked: 0, closedDays: 0, minutes: 0, hours: 0, openDays: 0, offlineDays: 0, orphanDays: 0, longDays: 0, anomalyDays: 0 } };
   if (!want) { return out; }
   var wantEmp = String(empId == null ? '' : empId).trim();
 
@@ -617,28 +675,36 @@ function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
     // 기록이 하나도 없는 직원은 표에서 뺀다 — 단, 그 직원을 콕 집어 요청했으면 빈 표로라도 넣어 준다
     if (!dates.length && id !== wantEmp) { return; }
     var days = [];
-    var tot = { daysWorked: 0, closedDays: 0, minutes: 0, hours: 0, openDays: 0, offlineDays: 0 };
+    var tot = { daysWorked: 0, closedDays: 0, minutes: 0, hours: 0, openDays: 0, offlineDays: 0, orphanDays: 0, longDays: 0, anomalyDays: 0 };
+    var longMin = Number(CFG.LONG_SHIFT_MIN || 720);
     dates.forEach(function (date) {
       var d = acc.days[date];
-      var notes = [];
-      if (d.offline) { notes.push('補記(オフライン)'); }
-      if (d.open) { notes.push('未退勤'); }
-      if (d.orphanOut) { notes.push('退勤のみ'); }
-      if (d.shifts > 1) { notes.push('複数回'); }
-      if (d.shifts === 0 && d.punches > 0) { notes.push('打刻のみ'); }
-      if (d.in && d.out && d.out <= d.in) { notes.push('翌日'); }
+      var notes = [], issues = [];
+      if (d.offline) { notes.push('補記(オフライン)'); issues.push('offline'); }
+      if (d.open) { notes.push('未退勤'); issues.push('open'); }
+      if (d.orphanOut) { notes.push('退勤のみ'); issues.push('orphan'); }
+      if (d.shifts > 1) { notes.push('複数回'); issues.push('multi'); }
+      if (d.shifts === 0 && d.punches > 0) { notes.push('打刻のみ'); issues.push('punchOnly'); }
+      if (d.in && d.out && d.out <= d.in) { notes.push('翌日'); issues.push('nextDay'); }
+      // v1.6: 12시간 이상은 '長時間' — 사실 표시일 뿐, 잔업·유급 같은 규정 계산은 하지 않는다
+      var isLong = (d.minutes >= longMin);
+      if (isLong) { notes.push('長時間'); issues.push('long'); }
       days.push({
         date: date, in: d.in, out: d.out,
         minutes: d.minutes,
         hours: Math.round(d.minutes / 60 * 100) / 100,
         shifts: d.shifts, punches: d.punches,
-        note: notes.join(' / ')
+        note: notes.join(' / '),
+        issues: issues
       });
       tot.daysWorked++;
       if (d.minutes > 0) { tot.closedDays++; }
       tot.minutes += d.minutes;
       if (d.open) { tot.openDays++; }
       if (d.offline) { tot.offlineDays++; }
+      if (d.orphanOut) { tot.orphanDays++; }
+      if (isLong) { tot.longDays++; }
+      if (d.open || d.orphanOut || isLong) { tot.anomalyDays++; }
     });
     tot.hours = Math.round(tot.minutes / 60 * 100) / 100;
     out.employees.push({ id: id, name: acc.name, days: days, totals: tot });
@@ -648,6 +714,9 @@ function buildMonthlyReport_(month, workRows, logRows, empList, empId) {
     out.totals.minutes += tot.minutes;
     out.totals.openDays += tot.openDays;
     out.totals.offlineDays += tot.offlineDays;
+    out.totals.orphanDays += tot.orphanDays;
+    out.totals.longDays += tot.longDays;
+    out.totals.anomalyDays += tot.anomalyDays;
   });
   out.totals.hours = Math.round(out.totals.minutes / 60 * 100) / 100;
   return out;
@@ -663,6 +732,109 @@ function mailSubject_(kind, timeJst, name) {
 function mailBody_(kind, timeJst, name) {
   return String(name == null ? '' : name) + ' 様\n\n' +
     String(timeJst == null ? '' : timeJst) + ' (JST) に「' + kindJa_(kind) + '」として記録されました。';
+}
+
+/* ------------------------------------------------------------------
+ * v1.6 — 관리자 근태 보정 (순수 함수 · 시트 없이 테스트)
+ *   빠진 출근·퇴근을 넣거나 시각을 고칠 때, 근무집계의 어느 줄을 어떻게 바꿀지 '계획'만 세운다.
+ *   실제 시트 쓰기는 correctApi_ 가 한다.
+ * ------------------------------------------------------------------ */
+
+/** '2026-12-15 09:00' / '2026-12-15T09:00' / 초 포함 → 분 단위 문자열. 틀리면 '' */
+function parseTimeInput_(v) {
+  var s = String(v == null ? '' : v).trim().replace('T', ' ');
+  var m = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(s);
+  if (!m) { return ''; }
+  var y = +m[1], mo = +m[2], da = +m[3], hh = +m[4], mi = +m[5];
+  if (mo < 1 || mo > 12 || da < 1 || da > 31 || hh > 23 || mi > 59) { return ''; }
+  var norm = y + '-' + p2_(mo) + '-' + p2_(da) + ' ' + p2_(hh) + ':' + p2_(mi);
+  var ms = parseJst_(norm);
+  if (!isFinite(ms)) { return ''; }
+  if (formatJst_(ms) !== norm) { return ''; }        // 2026-02-31 같은 없는 날짜
+  return norm;
+}
+
+/**
+ * 보정 계획 — workRows(근무집계 데이터 행)에서 그 직원·그 날짜 줄을 찾아
+ * 출근(D)/퇴근(E) 중 하나를 바꾸고, 둘 다 있으면 근무시간(분/시간)을 다시 계산한다.
+ *   · 출근 보정: 출근이 비어 있는 줄(퇴근만 있던 줄)을 우선 채우고, 없으면 그 날 마지막 줄을 고친다.
+ *   · 퇴근 보정: 열려 있는 줄(출근 있고 퇴근 빈 줄)을 우선 마감하고, 없으면 그 날 마지막 줄을 고친다.
+ *   · 그 날 줄이 아예 없으면 새 줄을 만든다(빠진 打刻 추가).
+ * 요청(req): { empId, kind:'출근'|'퇴근', time:'YYYY-MM-DD HH:mm', name } (name은 새 줄에 쓸 이름)
+ * 반환: { ok, code, message, action:'update'|'append', rowIndex, sheetRow, values, row,
+ *         empId, name, kind, timeJst, workDate, minutes, hours, warnings }
+ */
+function planCorrection_(workRows, req) {
+  req = req || {};
+  var empId = String(req.empId == null ? '' : req.empId).trim();
+  var kind = String(req.kind == null ? '' : req.kind).trim();
+  var timeJst = parseTimeInput_(req.time);
+  var out = {
+    ok: false, code: 'BAD_INPUT', message: '', action: '', rowIndex: -1, sheetRow: -1,
+    values: null, row: null, empId: empId, name: String(req.name == null ? '' : req.name).trim(),
+    kind: kind, timeJst: timeJst, workDate: '', minutes: null, hours: null, warnings: []
+  };
+  if (!empId) { out.message = '사번을 확인하세요.'; return out; }
+  if (kind !== '출근' && kind !== '퇴근') { out.message = '구분은 출근 또는 퇴근이어야 합니다.'; return out; }
+  if (!timeJst) { out.message = '시각은 2026-12-15 09:00 형식으로 넣어 주세요.'; return out; }
+
+  var date = timeJst.slice(0, 10);
+  var rows = workRows || [];
+  var sameEmp = function (r) { return String((r || [])[1] == null ? '' : (r || [])[1]).trim() === empId; };
+  var sameDay = function (r) { return cellToJstString_((r || [])[0]).slice(0, 10) === date; };
+  var inOf = function (r) { return cellToJstString_((r || [])[3]); };
+  var outOf = function (r) { return cellToJstString_((r || [])[4]); };
+
+  var idx = -1;
+  var i;
+  if (kind === '출근') {
+    for (i = rows.length - 1; i >= 0; i--) {                       // 퇴근만 있던 줄을 먼저 채운다
+      if (sameEmp(rows[i]) && sameDay(rows[i]) && !inOf(rows[i])) { idx = i; break; }
+    }
+  } else {
+    for (i = rows.length - 1; i >= 0; i--) {                       // 열린 줄을 먼저 마감한다
+      if (sameEmp(rows[i]) && sameDay(rows[i]) && inOf(rows[i]) && !outOf(rows[i])) { idx = i; break; }
+    }
+  }
+  if (idx < 0) {
+    for (i = rows.length - 1; i >= 0; i--) {
+      if (sameEmp(rows[i]) && sameDay(rows[i])) { idx = i; break; }
+    }
+  }
+
+  var d = '', e = '';
+  if (idx >= 0) {
+    var r = rows[idx] || [];
+    d = inOf(r);
+    e = outOf(r);
+    if (!out.name) { out.name = String(r[2] == null ? '' : r[2]).trim(); }
+  }
+  if (kind === '출근') { d = timeJst; } else { e = timeJst; }
+
+  var dur = (d && e) ? workDuration_(d, e) : null;
+  if (d && e && !dur) { out.warnings.push('퇴근이 출근보다 빠르거나 같습니다 — 근무시간은 비워 두었습니다.'); }
+  out.minutes = dur ? dur.minutes : null;
+  out.hours = dur ? dur.hours : null;
+  out.workDate = (d || e || timeJst).slice(0, 10);
+
+  if (idx >= 0) {
+    out.ok = true;
+    out.code = 'OK';
+    out.action = 'update';
+    out.rowIndex = idx;
+    out.sheetRow = idx + 2;                                        // 머리글 1행 + 데이터 시작 2행
+    out.values = [d, e, dur ? dur.minutes : '', dur ? dur.hours : ''];
+  } else {
+    out.ok = true;
+    out.code = 'OK';
+    out.action = 'append';
+    out.row = [
+      out.workDate, empId, out.name, d, e,
+      dur ? dur.minutes : '', dur ? dur.hours : '',
+      yearOfJst_(out.workDate), monthOfJst_(out.workDate)
+    ];
+  }
+  return out;
 }
 
 function fail_(code, message, extra) {
@@ -816,6 +988,9 @@ function doPost(e) {
       out = todayApi_(p);
     } else if (action === 'monthly') {
       out = monthlyApi_(p);
+    } else if (action === 'correct') {
+      // 쓰기 동작 — GET 으로는 받지 않는다. 키 검증은 correctApi_ 안에서 한다.
+      out = withLock_(function () { return correctApi_(p); });
     } else {
       out = fail_('UNKNOWN_ACTION', '알 수 없는 요청입니다: ' + action);
     }
@@ -969,6 +1144,74 @@ function monthlyApi_(p) {
     ok: true, code: 'OK', version: CFG.VERSION,
     month: rep.month, generatedJst: formatJst_(new Date()),
     employees: rep.employees, totals: rep.totals
+  };
+}
+
+/**
+ * action=correct : 관리자 근태 보정 (v1.6 · POST 전용 · 관리자 키 필요)
+ *   body { action:'correct', key, empId, kind:'출근'|'퇴근', time:'2026-12-15 18:30', memo }
+ *   1) 근무집계의 그 직원·그 날짜 줄의 출근/퇴근 시각을 고친다(그 날 줄이 없으면 새 줄).
+ *   2) 둘 다 있으면 근무시간(분/시간)을 다시 계산한다.
+ *   3) 打刻로그에 보정 기록을 1줄 더하고 '일시' 칸 메모에 이유·기록 시각을 남긴다(원래 打刻은 지우지 않는다).
+ *   4) 새 달·새 해면 기간별 합계 줄을 만든다 — 합계는 수식이라 근무집계가 고쳐지면 바로 따라온다.
+ */
+function correctApi_(p) {
+  var need = adminKey_();
+  if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
+  if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
+  var empId = String((p && (p.empId || p.id)) || '').trim();
+  if (!empId) { return fail_('BAD_EMP', '사번을 확인하세요.'); }
+  var emp = null;
+  try {
+    var er = readEmployeeRows_() || [];
+    for (var i = 0; i < er.length; i++) {
+      var row = er[i] || [];
+      if (String(row[0] == null ? '' : row[0]).trim() === empId) {
+        emp = { id: empId, name: String(row[1] == null ? '' : row[1]).trim() };
+        break;
+      }
+    }
+  } catch (eEmp) { emp = null; }
+  if (!emp) { return fail_('UNKNOWN_EMP', '직원 명부에 없는 사번입니다: ' + empId); }
+
+  var plan = planCorrection_(readWorkRows_(), { empId: empId, kind: p && p.kind, time: p && p.time, name: emp.name });
+  if (!plan.ok) { return fail_(plan.code, plan.message); }
+
+  var sh = sheet_(CFG.SHEET_WORK);
+  // readWorkRows_ 는 최근 20000줄부터 읽는다 — 그 시작 행을 더해야 실제 시트 행번호가 된다
+  if (plan.action === 'update') { plan.sheetRow = plan.rowIndex + Math.max(2, sh.getLastRow() - 20000 + 1); }
+  try {
+    if (plan.action === 'append') {
+      sh.appendRow(plan.row);
+      plan.sheetRow = sh.getLastRow();
+    } else {
+      sh.getRange(plan.sheetRow, 4, 1, 4).setValues([plan.values]);
+    }
+  } catch (eWork) {
+    return fail_('SAVE_FAILED', '근무집계 저장에 실패했습니다: ' + eWork);
+  }
+
+  // 打刻로그 — 보정했다는 사실을 남긴다 (원래 打刻 줄은 지우지 않는다)
+  var memo = String((p && (p.memo || p.reason)) || '').trim().slice(0, 120);
+  var noteText = '관리자 보정 — ' + (memo || '이유 미기재') + ' (기록 ' + formatJst_(new Date()) + ')';
+  var logSaved = false;
+  try {
+    var logSh = sheet_(CFG.SHEET_LOG);
+    logSh.appendRow([plan.timeJst, empId, plan.name || emp.name, plan.kind]);
+    try { logSh.getRange(logSh.getLastRow(), 1).setNote(noteText); } catch (eNote) {}
+    logSaved = true;
+  } catch (eLog) { /* 로그를 못 남겨도 근무집계 보정은 살린다 */ }
+
+  var warnings = plan.warnings.slice();
+  if (!logSaved) { warnings.push('log: 打刻로그에 보정 기록을 남기지 못했습니다.'); }
+  try { ensurePeriodRows_(plan.timeJst); } catch (ePeriod) { warnings.push('period: ' + ePeriod); }
+
+  return {
+    ok: true, code: 'OK', corrected: true, version: CFG.VERSION,
+    empId: empId, name: plan.name || emp.name, kind: plan.kind, timeJst: plan.timeJst,
+    workDate: plan.workDate, action: plan.action, sheetRow: plan.sheetRow,
+    workMinutes: plan.minutes, hours: plan.hours, memo: memo, logSaved: logSaved,
+    warnings: warnings, message: (plan.name || emp.name) + ' ' + plan.timeJst + ' ' + plan.kind + ' 보정'
   };
 }
 
@@ -1443,6 +1686,102 @@ function readEmployees_(ss) {
 }
 
 /* ------------------------------------------------------------------
+ * v1.6 — 전날 미퇴근자 요약 알림 (관리자가 원할 때 실행)
+ *   sendMissingOutAlert() : 어제(또는 지정한 날) 근무집계에서 퇴근이 비어 있는 줄을 모아
+ *     ALERT_TO(CFG.ALERT_TO 또는 스크립트 속성) 로 요약 메일을 보낸다.
+ *   createMissingOutTrigger() : 매일 09:00(JST) 자동 실행을 건다. deleteMissingOutTrigger() 로 해제.
+ *   시트 메뉴 'QR 출퇴근' 에서도 실행할 수 있다. 기본은 수동 — 트리거는 관리자가 원할 때만 건다.
+ * ------------------------------------------------------------------ */
+
+/** 알림 받을 주소 — CFG.ALERT_TO, 없으면 스크립트 속성 ALERT_TO */
+function alertTo_() {
+  var v = String(CFG.ALERT_TO || '').trim();
+  if (v) { return v; }
+  try { return String(PropertiesService.getScriptProperties().getProperty('ALERT_TO') || '').trim(); } catch (e) { return ''; }
+}
+
+/** 그 날 퇴근이 비어 있는 근무집계 줄 — 직원별로 묶어 { id, name, firstIn, count } 배열 (순수 함수) */
+function openShiftsOf_(workRows, date) {
+  var day = String(date == null ? '' : date).trim();
+  var out = [], byId = {};
+  var rows = workRows || [];
+  if (!day) { return out; }
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i] || [];
+    if (cellToJstString_(r[0]).slice(0, 10) !== day) { continue; }
+    var inStr = cellToJstString_(r[3]);
+    var outStr = cellToJstString_(r[4]);
+    if (!inStr || outStr) { continue; }              // 출근이 없거나 이미 마감된 줄
+    var id = String(r[1] == null ? '' : r[1]).trim();
+    if (!id) { continue; }
+    var rec = byId[id];
+    if (!rec) {
+      rec = byId[id] = { id: id, name: String(r[2] == null ? '' : r[2]).trim(), firstIn: inStr, count: 0 };
+      out.push(rec);
+    }
+    rec.count++;
+    if (inStr < rec.firstIn) { rec.firstIn = inStr; }
+  }
+  return out;
+}
+
+/**
+ * 전날 미퇴근자 요약 메일. opts: { date:'2026-12-14'(없으면 어제 JST), to:'메일', dryRun:true(안 보냄) }
+ * 반환: 사람이 읽는 한 줄 요약. 메일 제목·본문은 Logger 에도 남긴다.
+ */
+function sendMissingOutAlert(opts) {
+  opts = opts || {};
+  var date = String(opts.date || '').trim();
+  if (!date) { date = formatJst_(new Date(Date.now() - 86400000)).slice(0, 10); }
+  var parsed = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!parsed) { return '날짜는 2026-12-14 형식으로 넣어 주세요.'; }
+  var list = openShiftsOf_(readWorkRows_(), date);
+  var subject = '[QR打刻] 未退勤のお知らせ（' + date + '）';
+  var lines = list.map(function (f) {
+    var t = String(f.firstIn || '').slice(11, 16);
+    return '・' + f.name + '（' + f.id + '） 出勤 ' + t + (f.count > 1 ? ' ほか' + (f.count - 1) + '件' : '');
+  });
+  var body = list.length
+    ? (date + ' の未退勤（退勤打刻なし）は ' + list.length + '名です。\n\n' + lines.join('\n') +
+      '\n\n退勤時刻が分かっている場合は管理画面（admin.html）の「補正」で記録してください。')
+    : (date + ' の未退勤者はいません。');
+  Logger.log(subject + '\n' + body);
+
+  var to = String(opts.to || alertTo_() || '').trim();
+  var names = list.map(function (f) { return f.name + '(' + f.id + ')'; }).join(', ');
+  if (!list.length) { return date + ' 미퇴근자 없음' + (to ? '' : ' (ALERT_TO 없음)'); }
+  if (!to) { return date + ' 미퇴근 ' + list.length + '명 — 수신 주소(ALERT_TO)가 없어 메일은 보내지 않았습니다: ' + names; }
+  if (opts.dryRun) { return date + ' 미퇴근 ' + list.length + '명 (미리보기 — ' + to + ' 로 보낼 예정): ' + names; }
+  var sent = false, err = '';
+  try { sent = !!sendMail_(to, subject, body); } catch (e) { err = String(e); sent = false; }
+  return date + ' 미퇴근 ' + list.length + '명 — ' + (sent ? (to + ' 로 알림을 보냈습니다.') : ('메일 발송 실패' + (err ? ' (' + err + ')' : '')));
+}
+
+function menuMissingOut_() { toast_(sendMissingOutAlert()); }
+
+/** 매일 09:00(JST) 미퇴근 알림 트리거 설치 (관리자가 원할 때 편집기에서 한 번 실행) */
+function createMissingOutTrigger() {
+  try {
+    var ts = ScriptApp.getProjectTriggers() || [];
+    for (var i = 0; i < ts.length; i++) {
+      if (ts[i].getHandlerFunction && ts[i].getHandlerFunction() === 'menuMissingOut_') { ScriptApp.deleteTrigger(ts[i]); }
+    }
+    ScriptApp.newTrigger('menuMissingOut_').timeBased().atHour(9).nearMinute(0).everyDays(1).inTimezone('Asia/Tokyo').create();
+    return '매일 09:00(JST) 미퇴근 알림 트리거를 설치했습니다. (해제: deleteMissingOutTrigger) — 받을 주소: ' + (alertTo_() || '(없음 — ALERT_TO 를 설정하세요)');
+  } catch (e) { return '트리거 설치 실패: ' + e; }
+}
+
+function deleteMissingOutTrigger() {
+  try {
+    var n = 0, ts = ScriptApp.getProjectTriggers() || [];
+    for (var i = 0; i < ts.length; i++) {
+      if (ts[i].getHandlerFunction && ts[i].getHandlerFunction() === 'menuMissingOut_') { ScriptApp.deleteTrigger(ts[i]); n++; }
+    }
+    return '미퇴근 알림 트리거 ' + n + '개를 해제했습니다.';
+  } catch (e) { return '트리거 해제 실패: ' + e; }
+}
+
+/* ------------------------------------------------------------------
  * 시트 메뉴·편의 트리거 (v1.3)
  * ------------------------------------------------------------------ */
 
@@ -1451,6 +1790,8 @@ function onOpen() {
   try {
     SpreadsheetApp.getUi().createMenu('QR 출퇴근')
       .addItem('합계 새로고침 (월별·연도별 포함)', 'menuRefreshTotals_')
+      .addItem('미퇴근 알림 보내기 (전날)', 'menuMissingOut_')
+      .addItem('미퇴근 알림 트리거 설치 (매일 09:00)', 'createMissingOutTrigger')
       .addItem('처음 준비 (setup)', 'menuSetup_')
       .addItem('자체 점검 (selfTest)', 'menuSelfTest_')
       .addToUi();
@@ -1510,7 +1851,9 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
-  t('설정: 버전 1.5.0', CFG.VERSION === '1.5.0');
+  t('설정: 버전 1.6.0', CFG.VERSION === '1.6.0');
+  t('설정: 장시간 기준 12시간(720분)', CFG.LONG_SHIFT_MIN === 720);
+  t('설정: 미퇴근 알림 주소 자리 있음', CFG.ALERT_TO === '' && typeof alertTo_ === 'function');
   t('설정: 오프라인 補記 허용 창(3일·10분)', CFG.OFFLINE_MAX_AGE_MIN === 4320 && CFG.OFFLINE_FUTURE_MIN === 10);
   t('설정: PIN 없이 打刻 (REQUIRE_PIN=false)', CFG.REQUIRE_PIN === false);
   t('설정: 打刻로그 4열', LOG_HEADER.length === 4 && LOG_HEADER.join(',') === '일시(JST),사번,이름,구분');
@@ -1646,6 +1989,64 @@ function selfTest() {
   t('월별: empId 지정이면 1명만', mOne.employees.length === 1 && mOne.employees[0].id === 'E002');
   t('월별: 기록 없는 직원을 지정하면 빈 표', buildMonthlyReport_('2026-12', mRows, mLogs, [['E003', '셋째']], 'E003').employees.length === 1);
   t('월별: 잘못된 연월은 빈 결과', buildMonthlyReport_('2026-13', mRows, mLogs, [], '').employees.length === 0);
+
+  // --- v1.6: 이상 기록(未退勤·退勤のみ·長時間) ---
+  var dayRows16 = [
+    ['2026-12-14 09:00', 'E001', '테스트', '출근'],
+    ['2026-12-14 18:00', 'E002', '둘째', '퇴근'],
+    ['2026-12-14 09:10', 'E003', '셋째', '출근'],
+    ['2026-12-14 22:40', 'E003', '셋째', '퇴근']
+  ];
+  var s16 = summarizeDay_(dayRows16, '2026-12-14', [['E001', '테스트'], ['E002', '둘째'], ['E003', '셋째']], parseJst_('2026-12-15 09:00'));
+  var by16 = {};
+  s16.employees.forEach(function (e) { by16[e.id] = e; });
+  t('v1.6 하루: 지난날 출근만 → 未退勤(open)', by16.E001.issues.join(',') === 'open', JSON.stringify(by16.E001.issues));
+  t('v1.6 하루: 출근 없이 퇴근 → 退勤のみ(orphan)', by16.E002.issues.join(',') === 'orphan', JSON.stringify(by16.E002.issues));
+  t('v1.6 하루: 13시간30분 → 長時間(long)', by16.E003.issues.join(',') === 'long', JSON.stringify(by16.E003.issues));
+  t('v1.6 하루: 이상 집계', s16.counts.anomalyRows === 3 && s16.counts.issues.open === 1 &&
+    s16.counts.issues.orphan === 1 && s16.counts.issues.long === 1, JSON.stringify(s16.counts));
+  var s16Today = summarizeDay_([['2026-12-15 09:00', 'E001', '테스트', '출근']], '2026-12-15', [], parseJst_('2026-12-15 12:00'));
+  t('v1.6 하루: 오늘 근무 중은 이상 아님', s16Today.employees[0].issues.length === 0 && s16Today.employees[0].status === 'working');
+
+  var lRows = [['2026-12-21', 'E001', '테스트', '2026-12-21 08:00', '2026-12-21 21:00', 780, 13, '2026', '2026-12']];
+  var lLogs = [['2026-12-21 08:00', 'E001', '테스트', '출근'], ['2026-12-21 21:00', 'E001', '테스트', '퇴근']];
+  var lRep = buildMonthlyReport_('2026-12', lRows, lLogs, [['E001', '테스트']], '');
+  t('v1.6 월별: 12시간 이상은 長時間', lRep.employees[0].days[0].note.indexOf('長時間') >= 0 &&
+    lRep.employees[0].days[0].issues.indexOf('long') >= 0, lRep.employees[0].days[0].note);
+  t('v1.6 월별: 이상 일수 합계', lRep.totals.longDays === 1 && lRep.totals.anomalyDays === 1 &&
+    lRep.employees[0].totals.longDays === 1, JSON.stringify(lRep.totals));
+
+  // --- v1.6: 관리자 보정 ---
+  t('v1.6 보정: 시각 형식', parseTimeInput_('2026-12-15 09:00') === '2026-12-15 09:00' &&
+    parseTimeInput_('2026-12-15T09:00') === '2026-12-15 09:00' &&
+    parseTimeInput_('2026-12-15 9:05:33') === '2026-12-15 09:05');
+  t('v1.6 보정: 없는 날짜·형식 거부', parseTimeInput_('2026-02-31 09:00') === '' &&
+    parseTimeInput_('어제 밤') === '' && parseTimeInput_('2026-12-15') === '');
+
+  var cRows = [
+    ['2026-12-15', 'E001', '테스트', '2026-12-15 09:00', '', '', '', '2026', '2026-12'],
+    ['2026-12-16', 'E001', '테스트', '', '2026-12-16 18:00', '', '', '2026', '2026-12']
+  ];
+  var pClose = planCorrection_(cRows, { empId: 'E001', kind: '퇴근', time: '2026-12-15 18:30' });
+  t('v1.6 보정: 열린 줄 마감(update)', pClose.ok && pClose.action === 'update' && pClose.sheetRow === 2 &&
+    pClose.values[1] === '2026-12-15 18:30' && pClose.minutes === 570 && pClose.hours === 9.5, JSON.stringify(pClose));
+  var pIn = planCorrection_(cRows, { empId: 'E001', kind: '출근', time: '2026-12-16 09:15' });
+  t('v1.6 보정: 퇴근만 있던 줄에 출근 채움 + 시간 재계산', pIn.ok && pIn.sheetRow === 3 &&
+    pIn.values[0] === '2026-12-16 09:15' && pIn.minutes === 525, JSON.stringify(pIn));
+  var pAdd = planCorrection_(cRows, { empId: 'E002', kind: '출근', time: '2026-12-15 10:00', name: '둘째' });
+  t('v1.6 보정: 줄이 없으면 새 줄(append)', pAdd.ok && pAdd.action === 'append' && pAdd.row[0] === '2026-12-15' &&
+    pAdd.row[1] === 'E002' && pAdd.row[2] === '둘째' && pAdd.row[3] === '2026-12-15 10:00' && pAdd.row[7] === '2026', JSON.stringify(pAdd.row));
+  var pBad = planCorrection_(cRows, { empId: 'E001', kind: '퇴근', time: '2026-12-15 08:00' });
+  t('v1.6 보정: 퇴근이 출근보다 이르면 경고 + 시간 비움', pBad.ok && pBad.minutes === null && pBad.warnings.length === 1, JSON.stringify(pBad));
+  t('v1.6 보정: 잘못된 입력 거부', planCorrection_(cRows, { empId: '', kind: '출근', time: '2026-12-15 09:00' }).ok === false &&
+    planCorrection_(cRows, { empId: 'E001', kind: '점심', time: '2026-12-15 09:00' }).ok === false &&
+    planCorrection_(cRows, { empId: 'E001', kind: '출근', time: '12/15' }).ok === false);
+
+  var oList = openShiftsOf_(cRows, '2026-12-15');
+  t('v1.6 미퇴근: 출근만 있는 줄만 모음', oList.length === 1 && oList[0].id === 'E001' &&
+    oList[0].firstIn === '2026-12-15 09:00', JSON.stringify(oList));
+  t('v1.6 미퇴근: 날짜가 다르면 빈 목록', openShiftsOf_(cRows, '2026-12-16').length === 0 &&
+    openShiftsOf_(cRows, '').length === 0);
   t('일본어 구분', kindJa_('출근') === '出勤' && kindJa_('퇴근') === '退勤');
   t('일본어 메일 제목', mailSubject_('출근', '2026-12-15 09:01', '山田 太郎') === '[打刻] 09:01 出勤（山田 太郎）');
   t('일본어 메일 본문 (분 단위)', mailBody_('퇴근', '2026-12-15 18:03', '山田 太郎') ===
