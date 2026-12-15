@@ -104,7 +104,7 @@
   .doc .sign .lab{font-weight:700;margin-bottom:1.5mm}
   .doc .sign .sig-line{border-bottom:1px solid #333;height:9mm;margin-bottom:1.5mm}
   .doc .sign .sig-date{font-size:7.5pt;color:#444}
-  .doc .doc-note{font-size:7.4pt;color:#555;margin:3mm 0 0}
+  .doc .doc-note{font-size:7.2pt;color:#555;margin:2.5mm 0 0;break-inside:avoid}
   .doc .doc-org{font-size:10.5pt;font-weight:700;text-align:center;margin:0 0 1.5mm;letter-spacing:.06em}
   .doc .doc-org .br{font-weight:600;font-size:9pt;color:#333;margin-left:2mm}
   .doc .mt tr.issue td{background:#fff7ec}
@@ -181,7 +181,7 @@
       page-break-after:always;break-after:page}
     body.pm-pay .pdoc:last-child{page-break-after:auto;break-after:auto}
     body.pm-monthly #monthly-root{gap:0}
-    body.pm-monthly .doc{box-shadow:none;width:auto;min-height:274mm;padding:8mm 9mm;margin:0;
+    body.pm-monthly .doc{box-shadow:none;width:auto;min-height:272mm;padding:7mm 8mm;margin:0;
       page-break-after:always;break-after:page}
     body.pm-monthly .doc:last-child{page-break-after:auto;break-after:auto}
     .doc .mt th.noprint,.doc .mt td.noprint{display:none !important}
@@ -618,7 +618,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <div id="print-root"></div>
 </main>
 
-<script src="lib/qr-tc-core.js?v=1.8.0c"></script>
+<script src="lib/qr-tc-core.js?v=1.8.0d"></script>
 <script src="lib/qrcode-generator.js"></script>
 <script>
 (function () {
@@ -1428,14 +1428,15 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       '<td class="l">' + ((t.openDays || 0) ? ('未退勤 ' + t.openDays + '日') : '') + '</td>' +
       '<td class="noprint"></td></tr>' +
       '</tbody></table>' +
-      '<div class="sign">' +
-      '<div class="box"><div class="lab">本人確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
-      '<div class="box"><div class="lab">管理者確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
-      '</div>' +
+      // 각주는 서명란보다 위에 — 서명란이 페이지 아래(margin-top:auto)로 밀려도 각주가 다음 장으로 넘어가지 않는다
       '<p class="doc-note">※ QR 打刻記録（出勤・退勤・勤務時間・深夜）と勤怠区分（年休・欠勤など）をもとに作成。' +
       '所定 ' + att.dayMinutes + '分/日（' + (att.dayMinutes / 60) + '時間）・休憩自動控除 ' + esc((QRTC.BREAK_LABEL_JA || QRTC.BREAK_LABEL || {})[att.breakMode] || '') +
       '・月 ' + (att.limit60 / 60) + '時間超を 月60H超時 として数えています（割増率は含みません）。' +
-      '深夜は 22:00～翌05:00 の時間帯分のみ。休憩・残業代・有給の単価は給与明細書で計算します。</p>';
+      '深夜は 22:00～翌05:00 の時間帯分のみ。休憩・残業代・有給の単価は給与明細書で計算します。</p>' +
+      '<div class="sign">' +
+      '<div class="box"><div class="lab">本人確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
+      '<div class="box"><div class="lab">管理者確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
+      '</div>';
     return el;
   }
 
