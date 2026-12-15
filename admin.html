@@ -5,10 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QR 출퇴근 — 관리자 (직원 등록 · QR 발급 · 인쇄)</title>
 <!--
-  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.4.0
+  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.5.0
   · 이 페이지는 회사 PC에서만 열고, 직원에게 배포하지 않는다.
   · 명부와 토큰은 이 브라우저의 localStorage에만 저장된다. (서버로 보내지 않음)
   · 라이브러리: lib/qrcode-generator.js (QR 생성, 오프라인), lib/qr-tc-core.js (공통 로직)
+  · v1.5.0: '월별 마감표'(月次出勤簿) 탭 — 서버 action=monthly 로 직원별 일자별 출근·퇴근·근무시간을 받아
+            A4 출근부(서명·확인란 포함)로 보여 주고 PDF·인쇄한다. 평일/토·일/공휴일은 색과 「祝」로 구분.
+            '설정'에 태블릿 설정 QR(새 기기 세팅용, PKLSET1: 전용 접두사).
+            서버(Code.gs)가 v1.5.0 미만이면 상단에 '새 Code.gs 배포가 필요합니다' 안내.
   · v1.4.0: 상단 버전 표기를 최신으로(1.1 → 1.4.0), '오늘 현황'(누가 근무 중·미퇴근인지,
             서버 action=today + ADMIN_KEY), '시트와 대조'(브라우저 명부 ↔ 시트 직원 탭 차이),
             QR 카드 40mm로 키우고 카드가 페이지 경계에서 잘리지 않게 고정.
@@ -56,6 +60,29 @@
 
   /* 인쇄 미리보기 / 실제 인쇄 */
   #print-root{display:flex;flex-direction:column;gap:18px;align-items:center}
+  /* 월별 마감표(月次出勤簿) A4 (v1.5) */
+  #monthly-root{display:flex;flex-direction:column;gap:18px;align-items:center}
+  .doc{background:#fff;color:#000;width:210mm;min-height:297mm;padding:10mm 11mm;box-shadow:0 4px 18px rgba(0,0,0,.4);
+    font-family:"Noto Sans JP","Yu Gothic","Hiragino Kaku Gothic ProN","Meiryo",sans-serif;font-size:9pt;line-height:1.35}
+  .doc .doc-t{font-size:17pt;text-align:center;margin:0 0 4mm;letter-spacing:.18em;font-weight:700}
+  .doc .meta{width:100%;border-collapse:collapse;margin-bottom:3mm;font-size:9pt;table-layout:fixed}
+  .doc .meta th,.doc .meta td{border:1px solid #333;padding:1.4mm 2mm;text-align:left;height:7mm}
+  .doc .meta th{background:#f1f1f1;width:22mm;font-weight:600;white-space:nowrap}
+  .doc .mt{width:100%;border-collapse:collapse;font-size:8.5pt;table-layout:fixed}
+  .doc .mt th,.doc .mt td{border:1px solid #333;padding:.6mm .8mm;text-align:center;height:5.3mm;line-height:1.15}
+  .doc .mt th{background:#ececec;font-weight:600;font-size:8pt}
+  .doc .mt td.l{text-align:left;padding-left:1.4mm;font-size:7.4pt;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .doc .mt tr.empty td{color:#bbb}
+  .doc .mt tr.hol td{background:#fdeeee}
+  .doc .mt tr.sun td{background:#fdf3f3;color:#a33}
+  .doc .mt tr.sat td{background:#eef4ff;color:#046}
+  .doc .mt tr.total td{background:#f6f6f6;font-weight:700;font-size:8pt}
+  .doc .sign{display:flex;gap:6mm;margin-top:4mm}
+  .doc .sign .box{flex:1;border:1px solid #333;padding:2mm 2.5mm;min-height:20mm;font-size:8.5pt}
+  .doc .sign .lab{font-weight:700;margin-bottom:1.5mm}
+  .doc .sign .sig-line{border-bottom:1px solid #333;height:9mm;margin-bottom:1.5mm}
+  .doc .sign .sig-date{font-size:7.5pt;color:#444}
+  .doc .doc-note{font-size:7.4pt;color:#555;margin:3mm 0 0}
   .page{background:#fff;color:#000;width:210mm;min-height:297mm;padding:10mm;display:grid;
     grid-template-columns:1fr 1fr;grid-template-rows:repeat(4,1fr);gap:6mm;box-shadow:0 4px 18px rgba(0,0,0,.4)}
   .emp-card{border:1px dashed #999;border-radius:4mm;padding:3mm;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:1.2mm;
@@ -74,6 +101,12 @@
     #print-root{gap:0}
     .page{box-shadow:none;width:auto;min-height:auto;padding:6mm;page-break-after:always;break-after:page}
     .page:last-child{page-break-after:auto}
+    /* 월별 마감표 인쇄 — 화면의 흰 종이를 그대로 A4 한 장씩 */
+    body.pm-monthly #print-root,body.pm-monthly #print-opts{display:none !important}
+    body.pm-monthly #monthly-root{gap:0}
+    body.pm-monthly .doc{box-shadow:none;width:auto;min-height:auto;padding:8mm 9mm;margin:0;
+      page-break-after:always;break-after:page}
+    body.pm-monthly .doc:last-child{page-break-after:auto;break-after:auto}
     @page{size:A4 portrait;margin:0}
   }
 </style>
@@ -82,7 +115,7 @@
 <header>
   <h1>QR 출퇴근 — 관리자</h1>
   <span class="muted" id="hdr-sub"></span>
-  <span class="muted" style="font-size:12px;opacity:.75" id="ver-chip">v1.4.0 · 打刻はQRのみ</span>
+  <span class="muted" style="font-size:12px;opacity:.75" id="ver-chip">v1.5.0 · 打刻はQRのみ</span>
   <span class="sp"></span>
   <button class="btn primary" id="btn-print">인쇄 / PDF 저장</button>
 </header>
@@ -90,6 +123,7 @@
 <nav>
   <button data-tab="roster" class="on">직원 명부 · QR</button>
   <button data-tab="today">오늘 현황</button>
+  <button data-tab="monthly">월별 마감표</button>
   <button data-tab="csv">CSV · 시트</button>
   <button data-tab="set">설정</button>
 </nav>
@@ -99,6 +133,7 @@
     이 브라우저에는 암호학적 난수(crypto.getRandomValues)가 없습니다. QR 토큰이 예측 가능해질 수 있으니
     Chrome·Edge·Safari 최신 버전에서 열어 주세요.
   </div>
+  <div id="ver-warn" class="warn noprint" style="display:none"></div>
 
   <!-- ================= 명부 ================= -->
   <section id="tab-roster" class="on">
@@ -166,6 +201,28 @@
         </table>
       </div>
     </div>
+  </section>
+
+  <!-- ================= 월별 마감표 ================= -->
+  <section id="tab-monthly">
+    <div class="card noprint" id="monthly-ctrl">
+      <h2>월별 마감표 <span class="muted">月次出勤簿 · A4 PDF/인쇄</span></h2>
+      <div class="row" style="margin-bottom:10px">
+        <label class="row muted" style="gap:6px">연월 <input type="month" id="m-month" style="width:170px"></label>
+        <label class="row muted" style="gap:6px">직원 <select id="m-emp" style="width:190px"><option value="">전체</option></select></label>
+        <button class="btn primary" id="btn-monthly">불러오기</button>
+        <button class="btn" id="btn-print-monthly">인쇄 / PDF 저장</button>
+        <span class="muted" id="monthly-msg"></span>
+      </div>
+      <div class="row" id="monthly-summary"></div>
+      <p class="note" style="margin-top:10px">
+        서버의 <code>action=monthly</code>(Code.gs v1.5.0 이상)가 <b>근무집계</b>·<b>打刻로그</b>를 읽어 만듭니다
+        (읽기만 하며, 설정 탭의 <b>관리자 키</b>가 필요). <b>휴게시간·잔업·유급 같은 회사 규정은 계산하지 않습니다</b> —
+        기록된 출근·퇴근·근무시간과 사실(未退勤·補記 등)만 적습니다. 평일/토·일·공휴일은 색과 「祝」로 구분합니다.
+        브라우저 인쇄 대화상자에서 「PDF로 저장」을 고르면 파일로도 남습니다(여백 없음·배율 100%).
+      </p>
+    </div>
+    <div id="monthly-root"></div>
   </section>
 
   <!-- ================= CSV ================= -->
@@ -249,6 +306,27 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       </p>
     </div>
     <div class="card">
+      <h2>태블릿 설정 QR (새 기기 세팅)</h2>
+      <p class="note">
+        새 태블릿에서 긴 <code>/exec</code> 주소를 손으로 치지 않게, 지금 저장된 주소를 QR로 보여 줍니다.
+        태블릿 <b>index.html → ⚙ 관리 설정 → 「설정 QR 읽기」</b>로 찍으면 주소가 한 번에 들어갑니다.
+        출퇴근 QR과 섞이지 않도록 <b>PKLSET1:</b> 전용 접두사를 쓰고, 태블릿은 관리 비밀번호를 지난
+        설정 화면에서만 이 값을 받아들입니다(확인 창에 새 주소를 보여 준 뒤 적용).
+      </p>
+      <div class="row">
+        <button class="btn primary" id="btn-setup-qr">설정 QR 만들기</button>
+        <span class="muted" id="setup-qr-msg"></span>
+      </div>
+      <div id="setup-qr-wrap" style="display:none;margin-top:12px">
+        <img id="setup-qr-img" alt="설정 QR" style="width:220px;height:220px;background:#fff;border-radius:8px;image-rendering:pixelated">
+        <div class="mono" id="setup-qr-text" style="margin-top:8px;word-break:break-all;font-size:11.5px"></div>
+        <div class="row" style="margin-top:8px">
+          <input type="text" id="setup-link" readonly class="mono" style="flex:1;min-width:240px" placeholder="설정 링크">
+          <button class="btn small" id="btn-copy-setup-link">설정 링크 복사</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
       <h2>이 페이지에 대해</h2>
       <p class="note">
         QR을 만드는 일은 전부 이 브라우저 안에서 끝납니다(오프라인 동작). 명부·토큰은 이 PC의 브라우저 저장소(localStorage)에만 남습니다.
@@ -275,7 +353,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
 <script>
 (function () {
   'use strict';
-  var APP_VERSION = '1.4.0';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
+  var APP_VERSION = '1.5.0';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
   var LSK = { roster: 'qrtc.roster', url: 'qrtc.url', key: 'qrtc.key' };
   var roster = [];
   var editingId = null;
@@ -349,6 +427,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     });
     $('cnt').textContent = roster.length ? '(' + roster.length + '명)' : '(없음)';
     if ($('hdr-sub')) { $('hdr-sub').textContent = roster.length ? roster.length + '명 명부' : '명부 없음 — 샘플이나 CSV로 시작하세요'; }
+    if ($('m-emp')) { monthEmpOptions(roster); }
     renderPrint();
   }
   function btn(label, fn, cls) {
@@ -503,7 +582,8 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   function testConn() {
     msg('set-msg', '확인 중…');
     apiGet('action=health&t=' + Date.now()).then(function (j) {
-      if (j && j.ok) { msg('set-msg', '연결 OK · v' + (j.version || '?') + ' · 서버 시각 ' + (j.serverTimeJst || '') + ' · 직원 ' + (j.employees == null ? '?' : j.employees) + '명 / 로그 ' + (j.logRows == null ? '?' : j.logRows) + '행', 'ok'); }
+      checkServerVersion(j);
+      if (j && j.ok) { msg('set-msg', '연결 OK · v' + (j.version || '?') + ' · 서버 시각 ' + (j.serverTimeJst || '') + ' · 직원 ' + (j.employees == null ? '?' : j.employees) + '명 / 로그 ' + (j.logRows == null ? '?' : j.logRows) + '행' + (QRTC.needsServerUpdate(j.version) ? ' — ⚠ 새 Code.gs 배포 필요' : ''), QRTC.needsServerUpdate(j.version) ? 'bad' : 'ok'); }
       else { msg('set-msg', '서버 응답 이상: ' + ((j && j.message) || JSON.stringify(j)), 'bad'); }
     }).catch(function (e) {
       msg('set-msg', '연결 실패: ' + (e && e.message ? e.message : e) + ' — (1) URL 확인 (2) 배포 액세스 "모든 사용자" (3) 이 파일을 http(s)로 열었는지 확인', 'bad');
@@ -536,6 +616,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     msg('today-msg', '불러오는 중…');
     apiGet('action=today&key=' + encodeURIComponent(key) + (date ? '&date=' + encodeURIComponent(date) : '') + '&t=' + Date.now())
       .then(function (j) {
+        checkServerVersion(j);
         if (!j || !j.ok) { msg('today-msg', '실패: ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
         renderToday(j);
         msg('today-msg', (j.date || '') + ' · 서버 시각 ' + (j.serverTimeJst || ''), 'ok');
@@ -613,12 +694,184 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     }).catch(function (e) { msg('diff-msg', '실패: ' + (e && e.message ? e.message : e), 'bad'); });
   }
 
+  /* ---------------- 서버 버전 확인 (v1.5) ---------------- */
+  /** 응답의 version 이 이 화면이 요구하는 버전보다 낮으면 상단에 '새 Code.gs 배포 필요' 안내 */
+  function checkServerVersion(j) {
+    var el = $('ver-warn');
+    if (!el) { return false; }
+    var v = j && j.version;
+    if (!QRTC.needsServerUpdate(v)) { el.style.display = 'none'; el.innerHTML = ''; return false; }
+    el.style.display = '';
+    el.innerHTML = '서버(Code.gs) 버전이 <b>' + esc(v || '응답 없음') + '</b> 입니다 — 월별 마감표는 <b>v' + QRTC.SERVER_MIN_VERSION +
+      '</b> 이상이 필요합니다. Apps Script에 새 <b>Code.gs</b>를 붙여넣고 <b>배포 관리 → 새 버전 배포</b>를 해 주세요.';
+    return true;
+  }
+
+  /* ---------------- 월별 마감표 (v1.5) ---------------- */
+  var monthlyData = null;
+
+  function monthTitleJa(month) {
+    var m = /^(\d{4})-(\d{2})$/.exec(String(month || ''));
+    return m ? (m[1] + '年' + (+m[2]) + '月分') : String(month || '');
+  }
+
+  /** 직원 선택 칸 — 명부(브라우저) 순서. 이미 고른 값은 유지한다. */
+  function monthEmpOptions(list) {
+    var sel = $('m-emp');
+    if (!sel) { return; }
+    var cur = sel.value, seen = {}, opts = ['<option value="">전체</option>'];
+    (list || []).forEach(function (e) {
+      var id = String((e && e.id) || '').trim();
+      if (!id || seen[id]) { return; }
+      seen[id] = true;
+      opts.push('<option value="' + esc(id) + '">' + esc((e && e.name) || id) + ' (' + esc(id) + ')</option>');
+    });
+    sel.innerHTML = opts.join('');
+    sel.value = seen[cur] ? cur : '';
+  }
+
+  function loadMonthly() {
+    var key = apiKey();
+    if (!key) { msg('monthly-msg', '설정 탭의 관리자 키를 넣으세요. (서버 스크립트 속성 ADMIN_KEY)', 'bad'); return; }
+    var month = String($('m-month').value || '').trim();
+    if (!/^\d{4}-\d{2}$/.test(month)) { month = QRTC.currentMonthJst(); $('m-month').value = month; }
+    var empId = String($('m-emp').value || '').trim();
+    msg('monthly-msg', '불러오는 중…');
+    apiGet('action=monthly&key=' + encodeURIComponent(key) + '&month=' + encodeURIComponent(month) +
+      (empId ? '&empId=' + encodeURIComponent(empId) : '') + '&t=' + Date.now())
+      .then(function (j) {
+        checkServerVersion(j);
+        if (!j || !j.ok) { msg('monthly-msg', '실패: ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
+        renderMonthly(j);
+        var t = j.totals || {};
+        msg('monthly-msg', (j.month || month) + ' · ' + (j.employees || []).length + '명 · 서버 시각 ' + (j.generatedJst || ''), 'ok');
+      }).catch(function (e) { msg('monthly-msg', '실패: ' + (e && e.message ? e.message : e), 'bad'); });
+  }
+
+  function renderMonthly(j) {
+    monthlyData = j;
+    var root = $('monthly-root');
+    root.innerHTML = '';
+    var list = (j && j.employees) || [];
+    var t = (j && j.totals) || {};
+    $('monthly-summary').innerHTML =
+      '<span class="pill">' + esc(j.month || '') + '</span>' +
+      '<span class="pill">' + (t.employees || 0) + '명</span>' +
+      '<span class="pill">근무일 ' + (t.closedDays || 0) + '일</span>' +
+      '<span class="pill">총 근무 ' + (QRTC.durationJa(t.minutes) || '0分') + ' (' + (t.hours || 0) + 'h)</span>' +
+      ((t.openDays || 0) ? '<span class="pill off">未退勤 ' + t.openDays + '일</span>' : '') +
+      ((t.offlineDays || 0) ? '<span class="pill">補記 ' + t.offlineDays + '일</span>' : '');
+    // 서버에만 있는 사번(브라우저 명부에 없음)도 선택할 수 있게 채워 둔다
+    var known = {};
+    Array.prototype.forEach.call($('m-emp').options, function (o) { if (o.value) { known[o.value] = true; } });
+    var extra = list.filter(function (e) { return e && e.id && !known[e.id]; });
+    if (extra.length) {
+      var sel = $('m-emp'), cur = sel.value;
+      extra.forEach(function (e) {
+        var o = document.createElement('option');
+        o.value = e.id; o.textContent = (e.name || e.id) + ' (' + e.id + ')';
+        sel.appendChild(o);
+      });
+      sel.value = cur;
+    }
+    if (!list.length) {
+      root.innerHTML = '<p class="muted">이 달에 기록이 있는 직원이 없습니다. (연월·직원 선택을 확인하세요)</p>';
+      return;
+    }
+    list.forEach(function (emp) { root.appendChild(buildMonthlyDoc(j.month, emp)); });
+  }
+
+  /** 한 사람분 月次出勤簿 (A4) */
+  function buildMonthlyDoc(month, emp) {
+    var rows = QRTC.monthlyRows(month, (emp && emp.days) || []);
+    var t = (emp && emp.totals) || {};
+    var trs = rows.map(function (r) {
+      var cls = r.type === 'holiday' ? 'hol' : (r.type === 'sun' ? 'sun' : (r.type === 'sat' ? 'sat' : ''));
+      if (!r.hasData && r.type === 'weekday') { cls += ' empty'; }
+      return '<tr class="' + cls + '">' +
+        '<td>' + r.day + '</td>' +
+        '<td>' + esc(r.weekdayJa) + '</td>' +
+        '<td>' + esc(r.label) + '</td>' +
+        '<td class="l">' + esc(r.holidayName || '') + '</td>' +
+        '<td>' + esc(r.inText || '') + '</td>' +
+        '<td>' + esc(r.outText || '') + '</td>' +
+        '<td>' + esc(r.durationText || '') + '</td>' +
+        '<td class="l">' + esc(r.note || '') + '</td>' +
+        '</tr>';
+    }).join('');
+    var el = document.createElement('div');
+    el.className = 'doc';
+    el.setAttribute('data-emp', (emp && emp.id) || '');
+    el.innerHTML =
+      '<h2 class="doc-t">月 次 出 勤 簿</h2>' +
+      '<table class="meta"><tbody>' +
+      '<tr><th>社員番号</th><td>' + esc((emp && emp.id) || '') + '</td><th>氏名</th><td>' + esc((emp && emp.name) || '') + '</td></tr>' +
+      '<tr><th>対象年月</th><td>' + esc(monthTitleJa(month)) + '</td><th>拠点</th><td></td></tr>' +
+      '</tbody></table>' +
+      '<table class="mt"><thead><tr>' +
+      '<th style="width:8mm">日</th><th style="width:8mm">曜</th><th style="width:10mm">区分</th>' +
+      '<th style="width:26mm">祝日</th><th style="width:15mm">出勤</th><th style="width:15mm">退勤</th>' +
+      '<th style="width:18mm">勤務時間</th><th>備考</th></tr></thead><tbody>' +
+      trs +
+      '<tr class="total"><td colspan="4" style="text-align:left;padding-left:1.4mm">勤務日数 ' + (t.closedDays || 0) + '日 / 総勤務時間</td>' +
+      '<td colspan="2">' + esc(QRTC.durationJa(t.minutes) || '0分') + '</td>' +
+      '<td>' + (t.hours || 0) + 'h</td>' +
+      '<td class="l">' + ((t.openDays || 0) ? ('未退勤 ' + t.openDays + '日') : '') + '</td></tr>' +
+      '</tbody></table>' +
+      '<div class="sign">' +
+      '<div class="box"><div class="lab">本人確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
+      '<div class="box"><div class="lab">管理者確認</div><div class="sig-line"></div><div class="sig-date">署名　　　　　　　　　年　　月　　日</div></div>' +
+      '</div>' +
+      '<p class="doc-note">※ QR 打刻記録（出勤・退勤・勤務時間）をもとに作成。休憩時間・残業代・有給などの社内規程による計算は含みません。</p>';
+    return el;
+  }
+
+  function printMonthly() {
+    if (!monthlyData || !((monthlyData.employees || []).length)) {
+      msg('monthly-msg', '먼저 [불러오기]로 마감표를 만드세요.', 'bad'); return;
+    }
+    document.querySelectorAll('nav button').forEach(function (x) { x.classList.remove('on'); });
+    document.querySelector('nav button[data-tab="monthly"]').classList.add('on');
+    ['roster', 'today', 'monthly', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === 'monthly'); });
+    $('print-opts').style.display = 'none';
+    $('print-root').style.display = 'none';
+    document.body.classList.add('pm-monthly');
+    setTimeout(function () { window.print(); }, 60);
+  }
+  window.addEventListener('afterprint', function () { document.body.classList.remove('pm-monthly'); });
+
+  /* ---------------- 태블릿 설정 QR (v1.5) ---------------- */
+  function renderSetupQr() {
+    var url = String(localStorage.getItem(LSK.url) || '').trim() || String($('s-url').value || '').trim();
+    if (!url) { msg('setup-qr-msg', '먼저 위 칸에 /exec URL을 넣고 [저장]을 눌러 주세요.', 'bad'); $('setup-qr-wrap').style.display = 'none'; return; }
+    var payload = QRTC.makeSetupPayload(url);
+    if (!payload) { msg('setup-qr-msg', 'URL 형식이 아닙니다 (https://…/exec).', 'bad'); $('setup-qr-wrap').style.display = 'none'; return; }
+    $('setup-qr-img').src = qrUrl(payload, 520);
+    $('setup-qr-text').textContent = payload;
+    $('setup-link').value = QRTC.makeSetupLink(window.location.href, payload);
+    $('setup-qr-wrap').style.display = '';
+    msg('setup-qr-msg', '태블릿 index.html → ⚙ 관리 설정 → 「설정 QR 읽기」로 찍으세요.', 'ok');
+  }
+  function copySetupLink() {
+    var v = String($('setup-link').value || '');
+    if (!v) { return; }
+    var done = false;
+    var ta = $('setup-link');
+    try { ta.select(); done = document.execCommand('copy'); } catch (e) { done = false; }
+    if (!done && navigator.clipboard) {
+      navigator.clipboard.writeText(v).then(function () { msg('setup-qr-msg', '설정 링크를 복사했습니다.', 'ok'); })
+        .catch(function () { msg('setup-qr-msg', '복사 실패 — 칸에서 직접 선택해 복사하세요.'); });
+      return;
+    }
+    msg('setup-qr-msg', done ? '설정 링크를 복사했습니다.' : '복사 실패 — 칸에서 직접 선택해 복사하세요.', done ? 'ok' : 'bad');
+  }
+
   /* ---------------- 이벤트 ---------------- */
   document.querySelectorAll('nav button').forEach(function (b) {
     b.addEventListener('click', function () {
       document.querySelectorAll('nav button').forEach(function (x) { x.classList.remove('on'); });
       b.classList.add('on');
-      ['roster', 'today', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === b.getAttribute('data-tab')); });
+      ['roster', 'today', 'monthly', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === b.getAttribute('data-tab')); });
       $('print-opts').style.display = b.getAttribute('data-tab') === 'roster' ? '' : 'none';
       $('print-root').style.display = b.getAttribute('data-tab') === 'roster' ? '' : 'none';
       if (b.getAttribute('data-tab') === 'today' && !$('today-body').children.length) { loadToday(); }
@@ -644,7 +897,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   $('btn-print').addEventListener('click', function () {
     document.querySelectorAll('nav button').forEach(function (x) { x.classList.remove('on'); });
     document.querySelector('nav button[data-tab="roster"]').classList.add('on');
-    ['roster', 'today', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === 'roster'); });
+    ['roster', 'today', 'monthly', 'csv', 'set'].forEach(function (t) { $('tab-' + t).classList.toggle('on', t === 'roster'); });
     $('print-opts').style.display = '';
     $('print-root').style.display = '';
     renderPrint();
@@ -718,12 +971,18 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   $('btn-pull').addEventListener('click', pullFromSheet);
   $('btn-today').addEventListener('click', loadToday);
   $('btn-diff').addEventListener('click', diffRoster);
+  $('btn-monthly').addEventListener('click', loadMonthly);
+  $('btn-print-monthly').addEventListener('click', printMonthly);
+  $('btn-setup-qr').addEventListener('click', renderSetupQr);
+  $('btn-copy-setup-link').addEventListener('click', copySetupLink);
 
   /* ---------------- 시작 ---------------- */
   function init() {
     load();
     if (!(window.QRTC && QRTC.hasStrongRandom())) { $('weak-warn').style.display = ''; }
-    if ($('ver-chip')) { $('ver-chip').textContent = 'v' + APP_VERSION + ' · 打刻은 QR만'; }
+    if ($('ver-chip')) { $('ver-chip').textContent = 'v' + APP_VERSION + ' · 打刻はQRのみ'; }
+    if ($('m-month') && !$('m-month').value) { $('m-month').value = QRTC.currentMonthJst(); }
+    monthEmpOptions(roster);
     resetForm();
     renderTable();
     $('hdr-sub').textContent = roster.length ? roster.length + '명 명부' : '명부 없음 — 샘플이나 CSV로 시작하세요';

@@ -8,11 +8,15 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>QR 打刻 / QR 출퇴근</title>
 <!--
-  index.html — 태블릿 키오스크 화면  v1.4.0
+  index.html — 태블릿 키오스크 화면  v1.5.0
   · 서버: Code.gs (Google Apps Script) — 설정 화면에서 /exec URL 입력
   · 라이브러리: lib/qr-tc-core.js (공통 로직), lib/jsQR.js (QR 인식, 오프라인 동작)
   · 앱 설치 불필요. 브라우저 전체화면(키오스크)으로 띄워 쓴다.
   · v1.1.0: 직원 PIN 입력 화면과 스냅숏 사진 촬영을 없앴다. QR을 비추면 바로 打刻.
+  · v1.5.0: 새 태블릿 세팅을 간단하게 — 관리 설정에 「설정 QR 읽기」를 더했다.
+      관리 PC(admin.html 설정 탭)가 보여 주는 설정 QR(PKLSET1:…)이나 설정 링크(index.html?cfg=…)로
+      /exec 주소가 한 번에 들어간다. 적용 전에 새 주소를 보여 주고 확인을 받으며,
+      설정 링크는 관리 비밀번호를 지나야 적용된다. 출퇴근 QR(PKL:)과는 접두사가 달라 섞이지 않는다.
   · v1.4.0 (실사용 안정성):
       1) 통신이 끊겨도 打刻을 잃지 않는다 — 실패한 打刻은 이 기기의 localStorage 큐에
          "찍은 시각"과 함께 저장되고, 통신이 돌아오면 자동으로 다시 보낸다.
@@ -209,6 +213,9 @@
         <button id="btn-save-set">保存</button>
         <button id="btn-close-set">閉じる</button>
       </div>
+      <div class="set-row">
+        <button id="btn-setup-scan">設定QRを読み取る</button>
+      </div>
       <div class="set-status" id="set-status"></div>
       <div class="set-note" id="i-set-note"></div>
       <div class="set-row">
@@ -303,6 +310,15 @@
       testOk: '接続OK · v{v} · サーバー時刻 {t}',
       testFail: '接続できません: {m}',
       setNote: 'このURLは「Code.gs」をウェブアプリに公開したときの /exec URLです。アクセス範囲は「全員」にしてください。管理パスワードの初期値は 0000 です。必ず変更してください。',
+      setupScan: '設定QRを読み取る',
+      scanSetupTitle: '管理用の設定QRをかざしてください',
+      scanSetupHint: '管理PCの画面の設定QR',
+      setupBad: '設定QRではありません（出勤QR・他のQRは無視しました）',
+      setupFound: '設定QR: {u}',
+      setupConfirm: 'この端末の接続先を次のURLに変更します。\n\n新しい: {u}\n今の: {old}\n\n変更しますか？',
+      setupCanceled: '設定QRの適用をやめました',
+      setupApplied: '設定QRを適用しました: {u}',
+      setupPending: '設定QRを受け取りました。管理パスワードを入れると適用できます。',
       pwLabel: '管理パスワード変更',
       pwBtn: 'パスワード変更',
       reset: '全設定を初期化',
@@ -366,6 +382,15 @@
       testOk: '연결 OK · v{v} · 서버 시각 {t}',
       testFail: '연결 실패: {m}',
       setNote: '이 URL은 Code.gs를 웹앱으로 배포했을 때의 /exec 주소입니다. 액세스 범위는 "모든 사용자"로 두세요. 관리 비밀번호 초기값은 0000이며 반드시 바꾸세요.',
+      setupScan: '설정 QR 읽기',
+      scanSetupTitle: '관리용 설정 QR을 비춰 주세요',
+      scanSetupHint: '관리 PC 화면의 설정 QR',
+      setupBad: '설정 QR이 아닙니다 (출퇴근 QR·다른 QR은 무시했습니다)',
+      setupFound: '설정 QR: {u}',
+      setupConfirm: '이 기기의 접속 주소를 다음으로 바꿉니다.\n\n새 주소: {u}\n지금: {old}\n\n바꿀까요?',
+      setupCanceled: '설정 QR 적용을 취소했습니다',
+      setupApplied: '설정 QR을 적용했습니다: {u}',
+      setupPending: '설정 QR을 받았습니다. 관리 비밀번호를 넣으면 적용됩니다.',
       pwLabel: '관리 비밀번호 변경',
       pwBtn: '비밀번호 변경',
       reset: '전체 설정 초기화',
@@ -405,6 +430,8 @@
     queue: [],
     flushBusy: false,
     retryMode: 'scan',
+    scanMode: 'punch',      // 'punch' | 'setup' (설정 QR 읽기)
+    pendingSetup: null,     // 설정 링크(?cfg=)로 받은 설정 — 관리 비밀번호 뒤에 적용
     lastActive: Date.now(),
     wakeState: ''
   };
@@ -471,6 +498,7 @@
     $('i-url').textContent = T('url');
     $('i-lang').textContent = T('lang');
     $('i-set-note').textContent = T('setNote');
+    if ($('btn-setup-scan')) { $('btn-setup-scan').textContent = T('setupScan'); }
     $('i-pw').textContent = T('pwLabel');
     $('i-gate').textContent = T('gate');
     $('btn-test').textContent = T('test');
@@ -740,11 +768,15 @@
     });
   }
 
-  function beginScan() {
-    if (!/^https?:\/\//.test(S.url)) { showError(T('noUrl')); return; }
+  function beginScan(mode) {
+    var scanMode = (mode === 'setup') ? 'setup' : 'punch';
+    if (scanMode === 'punch' && !/^https?:\/\//.test(S.url)) { showError(T('noUrl')); return; }
+    S.scanMode = scanMode;
     S.posting = false;
     S.lastActive = Date.now();
     show('scan');
+    $('i-scan-title').textContent = scanMode === 'setup' ? T('scanSetupTitle') : T('scanTitle');
+    $('i-scan-hint').textContent = scanMode === 'setup' ? T('scanSetupHint') : T('scanHint');
     $('cam-info').textContent = T('camStarting');
     cam.running = false;
     cam.lastAt = 0;
@@ -766,7 +798,12 @@
       showError(camErrorText(err), true);
     });
     clearTimeout(S.idleTimer);
-    S.idleTimer = setTimeout(function () { if (S.screen === 'scan') { stopCamera(); stopCamWatch(); show('idle'); } }, IDLE_TIMEOUT_MS);
+    S.idleTimer = setTimeout(function () {
+      if (S.screen !== 'scan') { return; }
+      stopCamera(); stopCamWatch();
+      if (S.scanMode === 'setup') { S.scanMode = 'punch'; applyLang(); show('settings'); }
+      else { show('idle'); }
+    }, IDLE_TIMEOUT_MS);
   }
 
   /** 전면/후면(또는 연결된 다른 카메라)으로 바꿔 다시 연다 */
@@ -823,9 +860,11 @@
     if (res && res.data) { onQrText(res.data); }
   }
 
-  /** QR을 읽었다 → PIN 없이 곧바로 서버에 打刻을 보낸다 */
+  /** QR을 읽었다 → 설정 QR이면 확인 후 주소 적용, 아니면 곧바로 서버에 打刻을 보낸다 */
   function onQrText(text) {
     if (S.screen !== 'scan' || S.posting) { return; }
+    if (S.scanMode === 'setup') { onSetupQr(text); return; }
+    if (QRTC.isSetupPayload(text)) { return; }     // 설정 QR을 打刻로 보내지 않는다
     var token = QRTC.parseQrPayload(text);
     if (!token) { return; }                         // 다른 QR은 조용히 무시
     S.posting = true;
@@ -1037,12 +1076,12 @@
       });
   }
 
-  function checkHealth() {
+  function checkHealth(quiet) {
     if (!/^https?:\/\//.test(S.url) || !hasFetch()) { setDot(false); return; }
     apiGetHealth().then(function (j) {
       setDot(true);
       setTodayChip(j && j.todayPunches);
-      if (S.screen === 'settings') { $('set-status').textContent = T('testOk', { v: j.version || '?', t: j.serverTimeJst || '' }); }
+      if (S.screen === 'settings' && !quiet) { $('set-status').textContent = T('testOk', { v: j.version || '?', t: j.serverTimeJst || '' }); }
       // 통신이 돌아왔으면 밀린 打刻을 보낸다
       if (S.queue.length) { flushQueue(false); }
     }).catch(function () { setDot(false); });
@@ -1180,6 +1219,11 @@
     if (pw !== saved) { $('gate-err').textContent = T('wrongPw'); return; }
     closeGate();
     openSettings();
+    if (S.pendingSetup) {
+      var cfg = S.pendingSetup;
+      S.pendingSetup = null;
+      applySetupConfig(cfg, true);
+    }
   }
 
   function openSettings() {
@@ -1189,6 +1233,61 @@
     $('set-status').textContent = '';
     show('settings');
     renderQueueChip();
+  }
+
+  /* ============================================================
+   * 설정 QR (v1.5) — 새 태블릿의 /exec 주소를 QR·링크로 한 번에
+   *   · QR 원문은 PKLSET1:<url> (출퇴근 QR "PKL:"와 접두사가 다름)
+   *   · 이 화면(관리 비밀번호를 지난 설정)에서만 적용하고,
+   *     적용 전에 새 주소를 보여 주며 확인을 받는다.
+   * ============================================================ */
+  function applySetupConfig(cfg, ask) {
+    if (!cfg || !cfg.ok) { return false; }
+    var old = S.url || '(없음)';
+    $('set-status').textContent = T('setupFound', { u: cfg.url });
+    if (ask) {
+      var yes = false;
+      try { yes = window.confirm(T('setupConfirm', { u: cfg.url, old: old })); } catch (e) { yes = false; }
+      if (!yes) { $('set-status').textContent = T('setupCanceled'); return false; }
+    }
+    S.url = cfg.url;
+    $('set-url').value = cfg.url;
+    lsSet(LSK.url, cfg.url);
+    if (cfg.lang) { S.lang = cfg.lang; lsSet(LSK.lang, S.lang); applyLang(); }
+    updateCfgWarn();
+    $('set-status').textContent = T('setupApplied', { u: cfg.url });
+    checkHealth(true);      // 연결 확인은 하되 방금 쓴 '적용했습니다'를 덮어쓰지 않는다
+    return true;
+  }
+
+  /** 설정 QR을 찍었다 — 틀린 QR이면 계속 스캔, 맞으면 설정 화면으로 돌아가 적용 */
+  function onSetupQr(text) {
+    var cfg = QRTC.parseSetupPayload(text);
+    if (!cfg.ok) { showToast(T('setupBad')); return; }
+    S.posting = true;
+    cam.running = false;
+    if (cam.raf) { cancelAnimationFrame(cam.raf); cam.raf = 0; }
+    stopCamera();
+    stopCamWatch();
+    beep(1040, 0.06);
+    S.posting = false;
+    S.scanMode = 'punch';
+    applyLang();
+    show('settings');
+    applySetupConfig(cfg, true);
+  }
+
+  /** index.html?cfg=PKLSET1%3A… 로 열렸을 때 — 관리 비밀번호를 지나야 적용된다 */
+  function setupFromLocation() {
+    var cfg = QRTC.setupFromQuery(String(location.search || ''));
+    if (!cfg) {
+      if (/[?&]cfg=/.test(String(location.search || ''))) { showToast(T('setupBad')); }
+      return;
+    }
+    S.pendingSetup = cfg;
+    try { history.replaceState(null, '', String(location.pathname || 'index.html')); } catch (e) {}
+    showToast(T('setupPending'));
+    openGate();
   }
 
   function saveSettings() {
@@ -1226,7 +1325,11 @@
       ev.stopPropagation();
       flushQueue(true);
     });
-    $('btn-cancel').addEventListener('click', function () { stopCamera(); stopCamWatch(); show('idle'); });
+    $('btn-cancel').addEventListener('click', function () {
+      stopCamera(); stopCamWatch();
+      if (S.scanMode === 'setup') { S.scanMode = 'punch'; applyLang(); show('settings'); }
+      else { show('idle'); }
+    });
     $('btn-switch-cam').addEventListener('click', function (ev) { ev.stopPropagation(); switchCamera(); });
     $('btn-retry').addEventListener('click', function () {
       if (S.retryMode === 'flush') { flushQueue(true); show('idle'); }
@@ -1237,6 +1340,10 @@
     $('gate-cancel').addEventListener('click', closeGate);
     $('gate-input').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { gateOk(); } });
     $('btn-save-set').addEventListener('click', saveSettings);
+    $('btn-setup-scan').addEventListener('click', function () {
+      S.pendingSetup = null;
+      beginScan('setup');
+    });
     $('btn-close-set').addEventListener('click', function () { show('idle'); });
     $('btn-flush-now').addEventListener('click', function () { flushQueue(true); });
     $('btn-test').addEventListener('click', function () {
@@ -1245,7 +1352,8 @@
       var prev = S.url; S.url = url;
       $('set-status').textContent = '...';
       apiGetHealth().then(function (j) {
-        $('set-status').textContent = T('testOk', { v: j.version || '?', t: j.serverTimeJst || '' });
+        var warn = QRTC.needsServerUpdate(j && j.version) ? ' — ' + T('needServerUpdate') : '';
+        $('set-status').textContent = T('testOk', { v: j.version || '?', t: j.serverTimeJst || '' }) + warn;
         setDot(true);
         setTodayChip(j && j.todayPunches);
         S.url = prev;
@@ -1266,7 +1374,11 @@
     });
     document.addEventListener('keydown', function (ev) {
       S.lastActive = Date.now();
-      if (S.screen === 'scan' && ev.key === 'Escape') { stopCamera(); stopCamWatch(); show('idle'); }
+      if (S.screen === 'scan' && ev.key === 'Escape') {
+        stopCamera(); stopCamWatch();
+        if (S.scanMode === 'setup') { S.scanMode = 'punch'; applyLang(); show('settings'); }
+        else { show('idle'); }
+      }
     });
     document.addEventListener('pointerdown', function () {
       S.lastActive = Date.now();
@@ -1287,6 +1399,7 @@
     tickClock();
     setInterval(tickClock, 1000);
     checkHealth();
+    setupFromLocation();
     clearInterval(S.healthTimer);
     S.healthTimer = setInterval(checkHealth, 5 * 60 * 1000);
     // 화면 꺼짐 방지: 시작 시 한 번, 이후 30초마다 유지
