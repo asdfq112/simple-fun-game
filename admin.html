@@ -618,7 +618,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <div id="print-root"></div>
 </main>
 
-<script src="lib/qr-tc-core.js?v=1.8.0"></script>
+<script src="lib/qr-tc-core.js?v=1.8.0b"></script>
 <script src="lib/qrcode-generator.js"></script>
 <script>
 (function () {
@@ -1640,7 +1640,10 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       if (!sel.value && roster.length) { sel.value = roster[0].id; }
       fillPayForm(sel.value);
     }
-    if ($('p-paydate') && !$('p-paydate').value) { $('p-paydate').value = payDateDefault($('p-month').value); }
+    if ($('p-paydate') && !$('p-paydate').value) {
+      $('p-paydate').value = payDateDefault($('p-month').value);
+      $('p-paydate').setAttribute('data-auto', '1');
+    }
   }
   function computePay() {
     if (!payData || !payData.emp) { return; }
@@ -1684,7 +1687,10 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         }
         payData = { month: j.month || month, cd: QRTC.normalizeClosingDay(j.closingDay != null ? j.closingDay : cd), emp: emp, monthlyStatuses: j.dayStatuses || {} };
         if ($('p-month')) { $('p-month').value = payData.month; }
-        if (!$('p-paydate').value) { $('p-paydate').value = payDateDefault(payData.month); }
+        if ($('p-paydate') && (!$('p-paydate').value || $('p-paydate').getAttribute('data-auto') === '1')) {
+          $('p-paydate').value = payDateDefault(payData.month);
+          $('p-paydate').setAttribute('data-auto', '1');
+        }
         computePay();
         msg('pay-msg', payData.month + ' · ' + empId + ' · ' + (j.generatedJst || '') + (suffix ? ' · ' + suffix : ''), 'ok');
       })
@@ -1759,7 +1765,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       '<div class="cell"><span class="k">従業員コード</span>' + esc(p.empCode ? (p.empCode + ' (' + p.empId + ')') : p.empId) + '</div>' +
       '<div class="cell" style="flex:2"><span class="k">氏名</span>' + esc(p.name || '') + '</div>' +
       '</div>' +
-      '<div class="p-date">' + esc(monthTitleJa(p.month)) + '分　／　支払日：' + esc(jpDate(p.payDate)) +
+      '<div class="p-date">' + esc(monthTitleJa(p.month)) + '　／　支払日：' + esc(jpDate(p.payDate)) +
       '　／　給与締め日：' + esc(jpDate(p.closingDate)) + '</div>' +
       '<div class="p-net"><span class="k">差引支給額</span><span class="v">¥ ' + yen(p.netPay) + '</span></div>' +
       payBlock('支給', earnings, [{ label: '支給額合計', text: '¥ ' + yen(p.earningsTotal) }]) +
@@ -2041,7 +2047,12 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   }
   if ($('btn-pay-print')) { $('btn-pay-print').addEventListener('click', printPay); }
   if ($('btn-pay-csv')) { $('btn-pay-csv').addEventListener('click', downloadPayCsv); }
-  if ($('p-paydate')) { $('p-paydate').addEventListener('change', function () { if (payData && payData.pay) { computePay(); } }); }
+  if ($('p-paydate')) {
+    $('p-paydate').addEventListener('change', function () {
+      $('p-paydate').setAttribute('data-auto', '0');
+      if (payData && payData.pay) { computePay(); }
+    });
+  }
   if ($('p-month')) {
     $('p-month').addEventListener('change', function () {
       if ($('p-paydate')) { $('p-paydate').value = payDateDefault($('p-month').value); }
