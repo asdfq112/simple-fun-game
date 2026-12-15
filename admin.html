@@ -246,7 +246,7 @@
       </div>
       <div class="row" id="monthly-summary"></div>
       <p class="note" style="margin-top:10px">
-        서버의 <code>action=monthly</code>(Code.gs v1.5.0 이상)가 <b>근무집계</b>·<b>打刻로그</b>를 읽어 만듭니다
+        서버의 <code>action=monthly</code>(Code.gs v1.6.0 이상)가 <b>근무집계</b>·<b>打刻로그</b>를 읽어 만듭니다
         (읽기만 하며, 설정 탭의 <b>관리자 키</b>가 필요). <b>휴게시간·잔업·유급 같은 회사 규정은 계산하지 않습니다</b> —
         기록된 출근·퇴근·근무시간과 사실(未退勤·補記 등)만 적습니다. 평일/토·일·공휴일은 색과 「祝」로 구분합니다.
         브라우저 인쇄 대화상자에서 「PDF로 저장」을 고르면 파일로도 남습니다(여백 없음·배율 100%).
@@ -1196,9 +1196,9 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   });
   $('btn-test').addEventListener('click', testConn);
   $('btn-pull').addEventListener('click', pullFromSheet);
-  $('btn-today').addEventListener('click', loadToday);
+  $('btn-today').addEventListener('click', function () { loadToday(); });
   $('btn-diff').addEventListener('click', diffRoster);
-  $('btn-monthly').addEventListener('click', loadMonthly);
+  $('btn-monthly').addEventListener('click', function () { loadMonthly(); });
   $('btn-print-monthly').addEventListener('click', printMonthly);
   $('btn-csv-monthly').addEventListener('click', downloadMonthlyCsv);
   $('btn-save-org').addEventListener('click', saveOrg);
