@@ -8,13 +8,17 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>QR 打刻 / QR 출퇴근</title>
 <!--
-  index.html — 태블릿 키오스크 화면  v1.9.2
+  index.html — 태블릿 키오스크 화면  v1.9.3
   · 서버: Code.gs (Google Apps Script) — 설정 화면에서 /exec URL 입력
   · 라이브러리: lib/qr-tc-core.js (공통 로직), lib/jsQR.js (QR 인식, 오프라인 동작)
   · 앱 설치 불필요. 브라우저 전체화면(키오스크)으로 띄워 쓴다.
   · v1.9.1 (2026-12-17): lib/qr-tc-core.js 시급제 基本給 0원 버그 수정 — 화면 동작은 그대로.
   · v1.9.2 (2026-12-17): 휴게시간(기본 60분·직원별·날짜별 보정)은 관리자 화면(admin.html) 계산이다.
       태블릿 화면 자체는 바뀌지 않았고, 같이 쓰는 lib/qr-tc-core.js 버전만 올렸다(캐시 방지 ?v=1.9.2).
+  · v1.9.3 (2026-12-17): 카메라 스캔을 화면 가운데 **네모 박스 안쪽만** 읽는다.
+      예전에는 video 프레임 전체를 BarcodeDetector·jsQR 에 넘겨서 박스 밖 QR(옆 사람 카드·벽의 QR)까지 찍혔다.
+      이제는 보이는 박스(.reticle)에 해당하는 영상 픽셀만 잘라 캔버스에 그려 넘긴다(QRTC.computeGuideCropRect,
+      object-fit: cover 로 잘려 보이는 배율·여백까지 보정). 서버(Code.gs) 변경 없음 — 배포도 그대로.
   · v1.9.0: 단말 전용 키(KIOSK_KEY) — 설정 탭에 키 칸을 두고, 설정 QR에 함께 실린다.
       키가 저장돼 있으면 打刻 요청에 kioskKey 를 같이 보낸다(서버가 맞는지 검사). 없으면 예전과 똑같다.
       (회사 GPS 반경 제한은 지윤 님이 '하지 말라'고 해서 넣지 않았다)
@@ -238,7 +242,7 @@
     <div class="scan-head" id="i-scan-title">QRコードをかざしてください</div>
     <div class="video-wrap">
       <video id="video" playsinline muted autoplay></video>
-      <div class="reticle"></div>
+      <div class="reticle" id="qr-guide"></div>
     </div>
     <div class="cam-info" id="cam-info"></div>
     <div class="scan-foot">
@@ -327,7 +331,7 @@
   </div>
 </div>
 
-<script src="lib/qr-tc-core.js?v=1.9.2"></script>
+<script src="lib/qr-tc-core.js?v=1.9.3"></script>
 <script src="lib/jsQR.js"></script>
 <script>
 (function () {
@@ -945,6 +949,54 @@
     }).catch(function (err) { showError(camErrorText(err), true); });
   }
 
+  /* ---------- 스캔 영역 = 화면 가운데 네모 박스 안쪽 (v1.9.3) ----------
+   * 영상 프레임 전체를 읽으면 박스 밖에 있는 QR(옆 사람 카드·벽에 붙은 QR)도 찍힌다.
+   * 화면에 보이는 가이드 박스(#qr-guide)에 해당하는 영상 픽셀만 잘라 작업 캔버스에 그린 뒤
+   * 그 캔버스를 인식기(BarcodeDetector·jsQR)에 넘긴다. → 박스 안에 QR을 넣어야만 打刻된다.
+   *   · 영상은 object-fit: cover 로 잘려 보이므로 배율·여백을 계산해 화면 좌표를 영상 좌표로 옮긴다
+   *     (계산은 QRTC.computeGuideCropRect — lib/qr-tc-core.js, Node 단위 테스트로 검증)
+   *   · 화면 크기를 아직 못 재는 경우(숨김 등)에만 예전처럼 영상 전체를 쓴다
+   * ---------------------------------------------------------------- */
+  var guideEl = null;
+
+  /** 가이드 박스 안쪽의 영상 픽셀 영역. 잴 수 없으면 null */
+  function guideCrop(v) {
+    if (!window.QRTC || typeof QRTC.computeGuideCropRect !== 'function') { return null; }  // 옛 core가 캐시된 경우
+    if (!v || typeof v.getBoundingClientRect !== 'function') { return null; }
+    if (!guideEl) { guideEl = $('qr-guide'); }
+    if (!guideEl || typeof guideEl.getBoundingClientRect !== 'function') { return null; }
+    var vr, gr;
+    try {
+      vr = v.getBoundingClientRect();
+      gr = guideEl.getBoundingClientRect();
+    } catch (e) { return null; }
+    try {
+      return QRTC.computeGuideCropRect({
+        videoRect: vr, guideRect: gr,
+        videoWidth: v.videoWidth, videoHeight: v.videoHeight,
+        fit: 'cover'
+      });
+    } catch (e) { return null; }
+  }
+
+  /** 잘라 낼 영역(crop 이 없으면 영상 전체)을 작업 캔버스에 그린다. 못 그리면 null */
+  function drawScanCanvas(v, crop, maxSide) {
+    var sx = 0, sy = 0, sw = v.videoWidth || 0, sh = v.videoHeight || 0;
+    if (crop) { sx = crop.x; sy = crop.y; sw = crop.w; sh = crop.h; }
+    if (!(sw > 0) || !(sh > 0)) { return null; }
+    var k = Math.min(1, maxSide / Math.max(sw, sh));        // 원본보다 키우지는 않는다
+    var cw = Math.max(1, Math.round(sw * k)), ch = Math.max(1, Math.round(sh * k));
+    var ctx = null;
+    try {
+      if (workCanvas.width !== cw) { workCanvas.width = cw; }
+      if (workCanvas.height !== ch) { workCanvas.height = ch; }
+      ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx || typeof ctx.drawImage !== 'function') { return null; }
+      ctx.drawImage(v, sx, sy, sw, sh, 0, 0, cw, ch);
+    } catch (e) { return null; }
+    return { ctx: ctx, width: cw, height: ch, sx: sx, sy: sy, sw: sw, sh: sh, crop: crop };
+  }
+
   function loop() {
     if (!cam.running) { return; }
     cam.raf = requestAnimationFrame(loop);
@@ -954,27 +1006,27 @@
     if (!v || v.readyState < 2 || !v.videoWidth) { return; }
     cam.lastAt = now;
 
+    var crop = guideCrop(v);                          // 네모 박스 안쪽 (잴 수 없으면 null → 영상 전체)
+
     if (cam.detector) {
       if (cam.busyDetect) { return; }
       cam.busyDetect = true;
-      cam.detector.detect(v).then(function (codes) {
+      // 박스 안쪽만 그린 캔버스를 넘긴다. 캔버스를 못 만들면(2D 없음) 예전처럼 영상 전체.
+      var shot = crop ? drawScanCanvas(v, crop, 1280) : null;
+      cam.detector.detect(shot ? workCanvas : v).then(function (codes) {
         cam.busyDetect = false;
         if (codes && codes.length) { onQrText(codes[0].rawValue); }
       }).catch(function () { cam.busyDetect = false; cam.detector = null; });   // 실패하면 jsQR로 내려간다
       return;
     }
 
-    // jsQR 경로 (BarcodeDetector 미지원 브라우저)
-    var w = 640, h = Math.round(v.videoHeight * (640 / v.videoWidth));
-    if (!h || !isFinite(h)) { return; }
-    workCanvas.width = w; workCanvas.height = h;
-    var ctx = workCanvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) { return; }
-    ctx.drawImage(v, 0, 0, w, h);
+    // jsQR 경로 (BarcodeDetector 미지원 브라우저) — 역시 박스 안쪽만
+    var part = drawScanCanvas(v, crop, 640);
+    if (!part) { return; }
     var img;
-    try { img = ctx.getImageData(0, 0, w, h); } catch (e) { return; }
+    try { img = part.ctx.getImageData(0, 0, part.width, part.height); } catch (e) { return; }
     var res = null;
-    try { res = window.jsQR(img.data, w, h, { inversionAttempts: 'dontInvert' }); } catch (e2) { res = null; }
+    try { res = window.jsQR(img.data, part.width, part.height, { inversionAttempts: 'dontInvert' }); } catch (e2) { res = null; }
     if (res && res.data) { onQrText(res.data); }
   }
 
