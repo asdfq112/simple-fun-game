@@ -2540,9 +2540,11 @@ function closeShift_(rec) {
       var inStr = cellToJstString_(r[3]);
       var d = workDuration_(inStr, rec.timeJst);
       var row = start + i;
+      // v1.9.4: 휴게 보정은 '근무일'(A열 — 야간근무는 출근한 날)로 찾는다
+      var workDay = cellToJstString_(r[0]).slice(0, 10) || shiftDate_(rec.timeJst);
       sh.getRange(row, 5, 1, 3).setValues([[rec.timeJst, d ? d.minutes : '', d ? d.hours : '']]);
       // v1.9.4: 그 줄의 휴게(분)·실근무(분)도 같이 적는다(날짜별 보정·직원 기본 휴게 지금 설정으로)
-      var b = d ? breakForWork_(rec.id, shiftDate_(rec.timeJst), d.minutes) : null;
+      var b = d ? breakForWork_(rec.id, workDay, d.minutes) : null;
       sh.getRange(row, WORK_COL_BREAK, 1, 2).setValues([[b ? b.brk : '', b ? b.net : '']]);
       return { matched: true, row: row, minutes: d ? d.minutes : null, hours: d ? d.hours : null };
     }
