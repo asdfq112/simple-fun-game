@@ -8,10 +8,14 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+JP:wght@400;500;700&display=swap">
 <!--
-  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.9.0
+  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.9.1
   · 이 페이지는 회사 PC에서만 열고, 직원에게 배포하지 않는다.
   · 명부와 토큰은 이 브라우저의 localStorage에만 저장된다. (서버로 보내지 않음)
   · 라이브러리: lib/qrcode-generator.js (QR 생성, 오프라인), lib/qr-tc-core.js (공통 로직)
+  · v1.9.1 (2026-12-17): 시급제 직원의 基本給이 0원으로 나오던 버그 수정.
+      시급제는 基本給 = 시급÷60 × 所定内勤務時間(출근해서 일한 시간)으로 계산한다. 월급제만 월급을 그대로 쓴다.
+      有給手当도 시급제 기준으로 맞춰 월급제에 시급을 같이 넣어도 두 번 지급되지 않는다.
+      Code.gs(서버)는 1.9.0 그대로 — 재배포 필요 없음.
   · v1.9.0: 직원별 급여 조건 · 법정 연차(年次有給休暇) · 단말 전용 키.
       1) 직원 추가/수정에 입사일·고용형태(월급/시급)·기본급·시급·월 소정근로시간·통근수당(비과세/과세)·
          주 소정근로일수·연차 부여일수(비우면 법정) 칸. 급여명세서 탭에서 직원을 고르면 그 값이 자동으로 채워진다.
@@ -346,7 +350,7 @@
     </div>
   </div>
   <span class="sp"></span>
-  <span class="chip-ver" id="ver-chip">v1.9.0 · UI 리뉴얼</span>
+  <span class="chip-ver" id="ver-chip">v1.9.1 · 시급 기본급 수정</span>
   <button class="btn primary" id="btn-print">인쇄 / PDF 저장</button>
 </header>
 
@@ -807,12 +811,12 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <div id="print-root"></div>
 </main>
 
-<script src="lib/qr-tc-core.js?v=1.9.0c"></script>
+<script src="lib/qr-tc-core.js?v=1.9.1"></script>
 <script src="lib/qrcode-generator.js"></script>
 <script>
 (function () {
   'use strict';
-  var APP_VERSION = '1.9.0';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
+  var APP_VERSION = '1.9.1';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
   var LSK = { roster: 'qrtc.roster', url: 'qrtc.url', key: 'qrtc.key', company: 'qrtc.company', location: 'qrtc.location', closingDay: 'qrtc.closingDay',
     dayMinutes: 'qrtc.dayMinutes', breakMode: 'qrtc.breakMode', limit60: 'qrtc.month60Limit', dayStatus: 'qrtc.dayStatus',
     payPrefix: 'qrtc.pay.', deptCode: 'qrtc.deptCode', kiosk: 'qrtc.kiosk' };
@@ -2511,7 +2515,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   function init() {
     load();
     if (!(window.QRTC && QRTC.hasStrongRandom())) { $('weak-warn').style.display = ''; }
-    if ($('ver-chip')) { $('ver-chip').textContent = 'v' + APP_VERSION + ' · UI 리뉴얼'; }
+    if ($('ver-chip')) { $('ver-chip').textContent = 'v' + APP_VERSION + ' · 시급 기본급 수정'; }
     if ($('m-month') && !$('m-month').value) { $('m-month').value = QRTC.currentMonthJst(); }
     renderClosingSelects();
     monthEmpOptions(roster);
