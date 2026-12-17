@@ -1,0 +1,90 @@
+{
+  "ok": true,
+  "version": "1.9.0",
+  "date": "2026-12-17",
+  "serverTimeJst": "2026-12-17 20:50:12",
+  "requirePin": false,
+  "counts": {
+    "working": 4,
+    "done": 4,
+    "absent": 1,
+    "punches": 13,
+    "anomalyRows": 2,
+    "issues": {
+      "open": 1,
+      "orphan": 1,
+      "long": 0
+    }
+  },
+  "employees": [
+    {
+      "id": "E001",
+      "name": "沈 智允",
+      "status": "working",
+      "firstIn": "2026-12-17 09:01",
+      "lastOut": ""
+    },
+    {
+      "id": "E002",
+      "name": "佐藤 花子",
+      "status": "done",
+      "firstIn": "2026-12-17 08:52",
+      "lastOut": "2026-12-17 17:30"
+    },
+    {
+      "id": "E003",
+      "name": "鈴木 一郎",
+      "status": "done",
+      "firstIn": "2026-12-17 09:00",
+      "lastOut": "2026-12-17 18:12"
+    },
+    {
+      "id": "E004",
+      "name": "高橋 美咲",
+      "status": "working",
+      "firstIn": "2026-12-17 10:00",
+      "lastOut": ""
+    },
+    {
+      "id": "E005",
+      "name": "田中 健",
+      "status": "done",
+      "firstIn": "2026-12-17 09:30",
+      "lastOut": "2026-12-17 18:40"
+    },
+    {
+      "id": "E006",
+      "name": "山本 大輔",
+      "status": "working",
+      "firstIn": "2026-12-17 12:00",
+      "lastOut": ""
+    },
+    {
+      "id": "E007",
+      "name": "伊藤 さくら",
+      "status": "done",
+      "firstIn": "2026-12-17 08:45",
+      "lastOut": "2026-12-17 17:05"
+    },
+    {
+      "id": "E008",
+      "name": "渡辺 翔太",
+      "status": "absent",
+      "firstIn": "",
+      "lastOut": "",
+      "issues": [
+        "open"
+      ]
+    },
+    {
+      "id": "E009",
+      "name": "中村 由紀",
+      "status": "working",
+      "firstIn": "",
+      "lastOut": "2026-12-17 17:58",
+      "issues": [
+        "orphan"
+      ]
+    }
+  ]
+}
