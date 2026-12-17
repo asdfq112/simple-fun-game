@@ -89,7 +89,10 @@
   #dot{width:1.7vmin;height:1.7vmin;border-radius:50%;background:#CBD5E1;}
   #dot.ok{background:#12B76A;box-shadow:0 0 0 .5vmin rgba(18,183,106,.16);}
   #dot.bad{background:#F04438;box-shadow:0 0 0 .5vmin rgba(240,68,56,.14);}
-  #btn-gear{right:2.4vmin;bottom:1.8vmin;background:none;border:0;color:#C3CEDF;font-size:4vmin;padding:2vmin;}
+  #btn-gear{position:absolute;right:2.6vmin;bottom:2vmin;background:rgba(255,255,255,.7);border:1px solid var(--line);
+    border-radius:50%;width:8vmin;height:8vmin;display:flex;align-items:center;justify-content:center;
+    color:#B9C6D8;font-size:3.6vmin;padding:0;box-shadow:var(--sh-sm);}
+  #btn-gear:active{background:#F1F5F9;}
 
   /* 칩(대기화면 왼쪽 아래) — 미전송 건수 / 오늘 건수 / 화면 꺼짐 방지 안내 */
   #idle-chips{position:absolute;left:2.8vmin;bottom:6.4vmin;display:flex;flex-direction:column;align-items:flex-start;

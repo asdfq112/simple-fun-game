@@ -117,7 +117,7 @@
   .card h3{color:var(--fg2) !important}
 
   /* ---------------- 폼 ---------------- */
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px;align-items:end}
   label.f{display:flex;flex-direction:column;gap:5px;font-size:12px;font-weight:600;color:var(--dim)}
   input[type=text],input[type=email],input[type=url],input[type=password],input[type=date],input[type=month],
   input[type=datetime-local],input[type=number],select,textarea{
@@ -178,8 +178,9 @@
 
   /* ---------------- KPI 카드 ---------------- */
   #today-counts{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:12px;margin:14px 0 4px;align-items:stretch}
-  #today-counts .kpi{display:flex;flex-direction:column;gap:1px;background:#fff;border:1px solid var(--line);
-    border-left:3px solid var(--line2);border-radius:12px;padding:11px 14px;box-shadow:var(--sh-sm);min-width:0}
+  #today-counts .kpi{display:flex;flex-direction:column;justify-content:space-between;gap:1px;background:#fff;
+    border:1px solid var(--line);border-left:3px solid var(--line2);border-radius:12px;padding:11px 14px;
+    box-shadow:var(--sh-sm);min-width:0}
   #today-counts .kpi .kl{font-size:11.5px;font-weight:600;color:var(--dim);letter-spacing:.01em}
   #today-counts .kpi .kv{font-size:23px;font-weight:700;color:var(--fg);line-height:1.2;font-variant-numeric:tabular-nums;
     letter-spacing:-.02em;white-space:nowrap}
