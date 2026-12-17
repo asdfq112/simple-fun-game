@@ -26,6 +26,8 @@
  *   4. 합계 탭(직원별·월별·연도별)에 **총 휴게(분)**·**총 실근무(분)** 열을 더했다.
  *      기존 '총 근무시간(분)'은 예전처럼 근무시간(분)(F) 합계다 — 숫자가 갑자기 바뀌지 않게 두었다.
  *   5. 시트 머리글은 setup()/refreshTotals() 가 자동으로 넓힌다(기존 데이터 보존). Code.gs 1.9.4 필요.
+ *   fix(2026-12-17): 옛 9열 시트에서 refreshTotals() 만 돌리면 근무집계 1행 제목 J1·K1(휴게(분)·실근무(분))이
+ *      빈칸으로 남았다. 이제 ensureWorkHeader_() 가 refreshTotals() 안에서 머리글을 채운다(데이터는 건드리지 않는다).
  *
  *  v1.9.2 변경 (2026-12-17 지윤 님 요청: 휴게시간 — 기본 1시간 · 직원별 · 관리자 보정)
  *   1. 일별 근태 구분(dayst:<YYYY-MM>)에 breakMinutes(휴게 보정 분)를 같이 저장한다.
@@ -2697,11 +2699,36 @@ function setup() {
 }
 
 /**
+ * v1.9.4 fix: 근무집계 탭의 1행 머리글을 지금 스펙(WORK_HEADER 11열)으로 맞춘다.
+ *   v1.9.2까지의 9열 시트에서 setup() 없이 "합계 새로고침"만 실행해도
+ *   J1='휴게(분)', K1='실근무(분)' 제목이 생기게 한다. 데이터 줄은 건드리지 않는다.
+ * 반환: 머리글을 새로 채웠으면 true (이미 맞으면 false)
+ */
+function ensureWorkHeader_(ss) {
+  var sh = (ss || ss_()).getSheetByName(CFG.SHEET_WORK);
+  if (!sh) { return false; }
+  var head = sh.getRange(1, 1, 1, WORK_HEADER.length).getValues()[0] || [];
+  var same = true;
+  for (var i = 0; i < WORK_HEADER.length; i++) {
+    var cell = String(head[i] == null ? '' : head[i]).trim();
+    if (cell !== WORK_HEADER[i]) { same = false; break; }
+  }
+  if (!same) { sh.getRange(1, 1, 1, WORK_HEADER.length).setValues([WORK_HEADER]); }
+  sh.getRange(1, 1, 1, WORK_HEADER.length).setFontWeight('bold').setBackground('#eeeeee');
+  sh.getRange('J2:K').setNumberFormat('0');     // 휴게(분)·실근무(분) 정수
+  sh.setFrozenRows(1);
+  return !same;
+}
+
+/**
  * 합계 탭을 전부 다시 맞춘다 — 직원별 합계 · 월별 합계 · 연도별 합계 (수식).
  * 직원을 새로 추가하거나 근무집계를 손으로 고친 뒤 이 함수를 한 번 실행하면 된다.
  */
 function refreshTotals() {
   var ss = ss_();
+  // v1.9.4 fix: 합계를 맞추기 전에 근무집계 1행 머리글이 비어 있으면 먼저 채운다
+  var h = false;
+  try { h = ensureWorkHeader_(ss); } catch (eH) { h = false; }
   // v1.9.4: 근무집계의 휴게(분)·실근무(분)도 지금 설정으로 다시 계산한다
   resetBreakEnv_();
   var b = 0;
@@ -2710,7 +2737,8 @@ function refreshTotals() {
   var m = syncPeriodTotals_(ss, 'month');
   var y = syncPeriodTotals_(ss, 'year');
   var msg = '합계 ' + n + '명, 월별 ' + m + '줄, 연도별 ' + y + '줄 갱신.' +
-    (b > 0 ? (' 근무집계 휴게·실근무 ' + b + '줄 다시 계산.') : '');
+    (b > 0 ? (' 근무집계 휴게·실근무 ' + b + '줄 다시 계산.') : '') +
+    (h ? ' 근무집계 머리글 11열(휴게·실근무)을 채웠습니다.' : '');
   Logger.log(msg);
   return msg;
 }
