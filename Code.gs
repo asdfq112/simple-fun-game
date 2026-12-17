@@ -1,6 +1,6 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.8.0
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.8.1
  * ============================================================
  *  구성
  *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계" / "월별 합계" / "연도별 합계"
@@ -13,6 +13,13 @@
  *   3) 편집기에서 setup() 한 번 실행 → 탭·머리글·샘플 5명·서식 준비
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
+ *
+ *  v1.8.1 변경 (2026-12-17 — 관리자 보정이 '오늘 현황'에 안 보이던 버그)
+ *   1. action=today 가 근무집계(근무일)의 그 날 줄을 함께 읽는다 — summarizeDay_(…, workRows) 5번째 인자.
+ *      관리자 보정(action=correct)은 근무집계는 고치지만 打刻로그는 '지우지 않고 보정 줄을 덧붙이기'만 하므로,
+ *      로그만 세던 오늘 현황에는 보정 전 첫 출근 시각이 그대로 남았다. 이제 근무집계 시각이 우선이다.
+ *   2. readWorkRowsForDate_(날짜) — 오늘 현황용으로 근무집계에서 그 근무일 줄만 읽는다(최근 1000줄).
+ *   3. 시트 구조·setup() 그대로. admin.html/index.html 은 v1.8.0d 그대로 써도 된다(응답 형식 동일).
  *
  *  v1.8.0 변경 (지윤 님 요청: 회사 근태 요약표 · 연차 · 급여명세서)
  *   1. 일별 근태 구분 — action=setDayStatus (관리자 키 · POST) / action=dayStatus (읽기).
@@ -150,7 +157,7 @@ var CFG = {
   BREAK_MODE: 'none',              // v1.8: 휴게 자동 차감 — 'none'(0분) 'b45'(6시간초과 45분) 'b60'(8시간초과 60분)
   MONTH60_LIMIT_MIN: 3600,         // v1.8: 월 잔업 60시간 초과 기준(분) — 月60H超時
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
-  VERSION: '1.8.0'
+  VERSION: '1.8.1'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
@@ -324,11 +331,14 @@ function dayIssuesFor_(s, day, todayStr, nowMs, cfg) {
  *   dateStr : '2026-12-15'
  *   empList : 직원 시트 ['사번','이름'] (미출근자도 표에 나오게 하려고 받는다)
  *   nowMs   : (선택) 지금 시각 — 오늘 근무 중인 사람의 장시간 판정에 쓴다. 없으면 Date.now()
+ *   workRows: (선택 · v1.8.1) 근무집계 데이터 행 [['근무일','사번','이름','출근시각','퇴근시각',…], …]
+ *             그 날·그 직원 줄이 있으면 그 출근·퇴근 시각을 로그보다 먼저 믿는다.
+ *             (관리자 보정은 근무집계를 고치고 打刻로그에는 보정 줄을 덧붙이기만 해서, 로그만 보면 옛 시각이 남는다)
  * 반환: { date, employees:[{id,name,firstIn,lastOut,lastKind,count,status,issues}], counts:{...,issues,anomalyRows} }
  *   status: 'working'(마지막 기록이 출근) | 'done'(퇴근으로 끝남) | 'absent'(그날 기록 없음)
  *   issues: v1.6 — ['open'|'orphan'|'long'] (없으면 [])
  */
-function summarizeDay_(logRows, dateStr, empList, nowMs) {
+function summarizeDay_(logRows, dateStr, empList, nowMs, workRows) {
   var day = String(dateStr == null ? '' : dateStr).trim();
   var now = Number(nowMs);
   if (!isFinite(now)) { now = Date.now(); }
@@ -373,6 +383,46 @@ function summarizeDay_(logRows, dateStr, empList, nowMs) {
         if (!s.firstKind) { s.firstKind = kind; }
       }
     }
+  }
+  // v1.8.1: 근무집계(그 근무일) 줄이 있으면 그 출근·퇴근 시각을 쓴다 — 관리자 보정 반영
+  //   같은 날 여러 줄(휴게로 나눈 근무 등)이면 출근은 가장 이른 것, 퇴근은 가장 늦은 것을 보여 준다.
+  //   로그에 그 줄보다 늦은 기록이 있으면(보정 뒤 다시 찍은 打刻 등) 마지막 구분은 로그 쪽을 따른다.
+  var wrowsIn = (day && workRows) ? (workRows || []) : [];
+  var wacc = {}, worder = [];
+  for (var w = 0; w < wrowsIn.length; w++) {
+    var wrw = wrowsIn[w] || [];
+    if (cellToJstString_(wrw[0]).slice(0, 10) !== day) { continue; }
+    var wId = String(wrw[1] == null ? '' : wrw[1]).trim();
+    if (!wId) { continue; }
+    var wa = wacc[wId];
+    if (!wa) {
+      wa = wacc[wId] = { id: wId, name: '', firstIn: '', lastOut: '', lastMs: -1, lastKind: '', filled: 0 };
+      worder.push(wId);
+    }
+    if (!wa.name) { wa.name = String(wrw[2] == null ? '' : wrw[2]).trim(); }
+    var wIn = cellToJstString_(wrw[3]);
+    var wOut = cellToJstString_(wrw[4]);
+    if (wIn) {
+      wa.filled++;
+      if (!wa.firstIn || wIn < wa.firstIn) { wa.firstIn = wIn; }
+      var wInMs = parseJst_(wIn);
+      if (isFinite(wInMs) && wInMs >= wa.lastMs) { wa.lastMs = wInMs; wa.lastKind = '출근'; }
+    }
+    if (wOut) {
+      wa.filled++;
+      if (!wa.lastOut || wOut > wa.lastOut) { wa.lastOut = wOut; }
+      var wOutMs = parseJst_(wOut);
+      if (isFinite(wOutMs) && wOutMs >= wa.lastMs) { wa.lastMs = wOutMs; wa.lastKind = '퇴근'; }
+    }
+  }
+  for (var wi = 0; wi < worder.length; wi++) {
+    var wv = wacc[worder[wi]];
+    if (!wv || !wv.filled) { continue; }
+    var wslot = slot(wv.id, wv.name);
+    if (wv.firstIn) { wslot.firstIn = wv.firstIn; }
+    if (wv.lastOut) { wslot.lastOut = wv.lastOut; }
+    if (wv.lastKind && wv.lastMs >= wslot.lastMs) { wslot.lastMs = wv.lastMs; wslot.lastKind = wv.lastKind; }
+    if (wslot.count < wv.filled) { wslot.count = wv.filled; }   // 로그가 없어도 근무집계에 기록이 있으면 '미출근'은 아니다
   }
   var out = [];
   for (var k = 0; k < order.length; k++) {
@@ -1320,7 +1370,11 @@ function todayApi_(p) {
   var today = String((p && p.date) || '').trim();
   if (!today) { today = formatJst_(new Date()).slice(0, 10); }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(today)) { return fail_('BAD_DATE', '날짜는 2026-12-15 형식으로 넣어 주세요.'); }
-  var sum = summarizeDay_(readLogTail_(3000), today, readEmployees_(ss_()));
+  // v1.8.1: 근무집계의 그 날 줄도 함께 본다 — 관리자 보정(시각 수정)이 화면에 바로 반영되게.
+  //   근무집계를 못 읽어도(권한·탭 문제) 오늘 현황 자체는 로그만으로 보여 준다.
+  var dayWork = [];
+  try { dayWork = readWorkRowsForDate_(today); } catch (eWork) { dayWork = []; }
+  var sum = summarizeDay_(readLogTail_(3000), today, readEmployees_(ss_()), Date.now(), dayWork);
   return {
     ok: true, code: 'OK', version: CFG.VERSION, date: sum.date,
     employees: sum.employees, counts: sum.counts,
@@ -1908,13 +1962,30 @@ function readLogRowsWithNotes_(n) {
   return vals;
 }
 
-/** 근무집계 전체(최근 20000줄까지) — 월별 마감표용 (v1.5) */
-function readWorkRows_() {
+/** 근무집계 전체(기본 최근 20000줄까지) — 월별 마감표용 (v1.5) · v1.8.1: n 으로 읽는 줄 수를 줄일 수 있다 */
+function readWorkRows_(n) {
   var sh = sheet_(CFG.SHEET_WORK);
   var last = sh.getLastRow();
   if (last < 2) { return []; }
-  var start = Math.max(2, last - 20000 + 1);
+  var take = Number(n) > 0 ? Math.floor(Number(n)) : 20000;
+  var start = Math.max(2, last - take + 1);
   return sh.getRange(start, 1, last - start + 1, WORK_HEADER.length).getValues();
+}
+
+/**
+ * 근무집계에서 특정 근무일(YYYY-MM-DD)의 줄만 — action=today 가 보정된 시각을 읽을 때 쓴다 (v1.8.1)
+ *   근무집계는 근무일 순서로 아래에 쌓이므로 최근 n줄(기본 1000줄)에서 찾으면 충분하다.
+ *   (보정으로 나중에 생긴 지난 날짜 줄도 맨 아래에 붙으므로 이 범위에 들어온다)
+ */
+function readWorkRowsForDate_(dateStr, n) {
+  var day = String(dateStr == null ? '' : dateStr).trim();
+  if (!day) { return []; }
+  var rows = readWorkRows_(Number(n) > 0 ? n : 1000);
+  var out = [];
+  for (var i = 0; i < rows.length; i++) {
+    if (cellToJstString_((rows[i] || [])[0]).slice(0, 10) === day) { out.push(rows[i]); }
+  }
+  return out;
 }
 
 /** 그 직원의 가장 마지막 로그 (아래에서 위로) — 취소된 줄은 건너뛴다(v1.7) */
@@ -2555,7 +2626,7 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
-  t('설정: 버전 1.8.0', CFG.VERSION === '1.8.0');
+  t('설정: 버전 1.8.1', CFG.VERSION === '1.8.1');
   t('설정: 1일 소정근로 480분', CFG.WORK_MINUTES_PER_DAY === 480);
   t('설정: 휴게 자동 차감 없음(기본)', CFG.BREAK_MODE === 'none');
   t('설정: 월 60시간 초과 기준(3600분)', CFG.MONTH60_LIMIT_MIN === 3600);
@@ -2717,6 +2788,55 @@ function selfTest() {
     s16.counts.issues.orphan === 1 && s16.counts.issues.long === 1, JSON.stringify(s16.counts));
   var s16Today = summarizeDay_([['2026-12-15 09:00', 'E001', '테스트', '출근']], '2026-12-15', [], parseJst_('2026-12-15 12:00'));
   t('v1.6 하루: 오늘 근무 중은 이상 아님', s16Today.employees[0].issues.length === 0 && s16Today.employees[0].status === 'working');
+
+  // --- v1.8.1: 관리자 보정(근무집계)이 오늘 현황에 반영된다 ---
+  var dRows81 = [
+    ['2026-12-15 09:00', 'E001', '테스트', '출근'],        // 보정 전 원래 打刻 (로그는 지우지 않는다)
+    ['2026-12-15 17:40', 'E001', '테스트', '퇴근'],
+    ['2026-12-15 08:30', 'E001', '테스트', '출근'],        // 관리자 보정 줄
+    ['2026-12-15 09:00', 'E002', '둘째', '출근']
+  ];
+  var wRows81 = [
+    ['2026-12-15', 'E001', '테스트', '2026-12-15 08:30', '2026-12-15 17:40', 550, 9.17, '2026', '2026-12'],
+    ['2026-12-15', 'E002', '둘째', '2026-12-15 09:00', '', '', '', '2026', '2026-12']
+  ];
+  var s81 = summarizeDay_(dRows81, '2026-12-15', [['E001', '테스트'], ['E002', '둘째'], ['E003', '셋째']],
+    parseJst_('2026-12-15 20:00'), wRows81);
+  var by81 = {};
+  s81.employees.forEach(function (e) { by81[e.id] = e; });
+  t('v1.8.1 하루: 보정한 출근 시각(08:30)이 오늘 현황에 나온다', by81.E001.firstIn === '2026-12-15 08:30', by81.E001.firstIn);
+  t('v1.8.1 하루: 보정한 퇴근 시각도 그대로', by81.E001.lastOut === '2026-12-15 17:40' && by81.E001.status === 'done');
+  t('v1.8.1 하루: 근무집계에 출근만 있으면 근무 중', by81.E002.status === 'working' && by81.E002.firstIn === '2026-12-15 09:00');
+  t('v1.8.1 하루: 근무집계에 없는 사람은 로그·명부대로', by81.E003.status === 'absent' && s81.counts.total === 3);
+  t('v1.8.1 하루: 근무집계만 있고 로그가 없어도 보인다', (function () {
+    var only = summarizeDay_([], '2026-12-15', [['E001', '테스트']], parseJst_('2026-12-15 20:00'), wRows81);
+    return only.employees[0].firstIn === '2026-12-15 08:30' && only.employees[0].lastOut === '2026-12-15 17:40' &&
+      only.employees[0].status === 'done' && only.counts.punches === 3 && only.counts.absent === 0;
+  })());
+  t('v1.8.1 하루: 근무집계 인자를 안 주면 예전과 똑같다', (function () {
+    var old = summarizeDay_(dRows81, '2026-12-15', [['E001', '테스트']], parseJst_('2026-12-15 20:00'));
+    return old.employees[0].firstIn === '2026-12-15 09:00' && old.employees[0].count === 3;
+  })());
+  t('v1.8.1 하루: 같은 날 여러 줄이면 가장 이른 출근·늦은 퇴근', (function () {
+    var wSplit = [
+      ['2026-12-15', 'E001', '테스트', '2026-12-15 13:00', '2026-12-15 18:00', 300, 5, '2026', '2026-12'],
+      ['2026-12-15', 'E001', '테스트', '2026-12-15 09:00', '2026-12-15 12:00', 180, 3, '2026', '2026-12']
+    ];
+    var sp = summarizeDay_([], '2026-12-15', [['E001', '테스트']], parseJst_('2026-12-15 20:00'), wSplit);
+    return sp.employees[0].firstIn === '2026-12-15 09:00' && sp.employees[0].lastOut === '2026-12-15 18:00' &&
+      sp.employees[0].status === 'done' && sp.employees[0].count === 4;
+  })());
+  t('v1.8.1 하루: 지난 날 퇴근 없는 보정은 未退勤(open)', (function () {
+    var wPast = [['2026-12-14', 'E001', '테스트', '2026-12-14 09:30', '', '', '', '2026', '2026-12']];
+    var sPast = summarizeDay_([], '2026-12-14', [['E001', '테스트']], parseJst_('2026-12-15 10:00'), wPast);
+    return sPast.employees[0].issues.join(',') === 'open' && sPast.counts.issues.open === 1;
+  })());
+  t('v1.8.1 하루: 보정 뒤 다시 찍은 늦은 打刻은 로그 쪽 구분을 따른다', (function () {
+    var wAhead = [['2026-12-15', 'E001', '테스트', '2026-12-15 08:30', '2026-12-15 17:00', 510, 8.5, '2026', '2026-12']];
+    var logs = [['2026-12-15 08:30', 'E001', '테스트', '출근'], ['2026-12-15 19:00', 'E001', '테스트', '출근']];
+    var sAhead = summarizeDay_(logs, '2026-12-15', [['E001', '테스트']], parseJst_('2026-12-15 20:00'), wAhead);
+    return sAhead.employees[0].firstIn === '2026-12-15 08:30' && sAhead.employees[0].status === 'working';
+  })());
 
   var lRows = [['2026-12-21', 'E001', '테스트', '2026-12-21 08:00', '2026-12-21 21:00', 780, 13, '2026', '2026-12']];
   var lLogs = [['2026-12-21 08:00', 'E001', '테스트', '출근'], ['2026-12-21 21:00', 'E001', '테스트', '퇴근']];
