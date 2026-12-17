@@ -1,6 +1,6 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.8.1
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.9.0
  * ============================================================
  *  구성
  *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계" / "월별 합계" / "연도별 합계"
@@ -13,6 +13,19 @@
  *   3) 편집기에서 setup() 한 번 실행 → 탭·머리글·샘플 5명·서식 준비
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
+ *
+ *  v1.9.0 변경 (지윤 님 요청: 직원별 급여 조건 · 법정 연차 · 단말 보안)
+ *   1. 직원별 급여 조건 — 스크립트 속성 empmeta = {"E001":{"hireDate":"2020-04-01", …}}
+ *      action=empMeta (읽기) / action=setEmpMeta (관리자 키 · 쓰기). 시트 탭을 늘리지 않는다(setup() 그대로).
+ *      담는 값: hireDate(入社日) · payType(monthly|hourly) · baseSalary · hourlyWage ·
+ *              monthlyScheduledHours(기본 160) · commuteNonTax · commuteTax · weeklyDays(주 소정근로일수, 기본 5).
+ *   2. 단말 전용 키 — 스크립트 속성 KIOSK_KEY 가 있으면 action=punch 에 kioskKey 가 맞아야 한다.
+ *      없으면 예전과 똑같이 통과(하위 호환). action=setKioskKey(관리자 키)로 넣고 지울 수 있다.
+ *      (회사 GPS 반경 제한은 지윤 님이 '하지 말라'고 해서 v1.9.0 범위에서 뺐다)
+ *   3. action=dayStatus 가 from/to 범위를 받는다 — 관리자 화면이 연차 사용일수(年休·半休)를
+ *      1년 치에서 세기 위한 것. 마감 기간(month) 요청은 예전과 같다.
+ *   4. action=employees 응답에 meta(급여 조건)를 함께 넣는다(없으면 {}).
+ *   5. 시트 구조(6탭)·setup() 재실행 불필요. admin.html/index.html 은 v1.9.0 부터 필요.
  *
  *  v1.8.1 변경 (2026-12-17 — 관리자 보정이 '오늘 현황'에 안 보이던 버그)
  *   1. action=today 가 근무집계(근무일)의 그 날 줄을 함께 읽는다 — summarizeDay_(…, workRows) 5번째 인자.
@@ -157,7 +170,8 @@ var CFG = {
   BREAK_MODE: 'none',              // v1.8: 휴게 자동 차감 — 'none'(0분) 'b45'(6시간초과 45분) 'b60'(8시간초과 60분)
   MONTH60_LIMIT_MIN: 3600,         // v1.8: 월 잔업 60시간 초과 기준(분) — 月60H超時
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
-  VERSION: '1.8.1'
+  KIOSK_KEY: '',                   // v1.9: 비우면 "스크립트 속성 KIOSK_KEY". 설정하면 action=punch 에 kioskKey 가 필요
+  VERSION: '1.9.0'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
@@ -189,6 +203,20 @@ function isActive_(v) {
   if (s === '') { return true; }
   if (s === 'false' || s === '0' || s === 'no' || s === 'n' || s === '사용안함' || s === '×' || s === '無効') { return false; }
   return true;
+}
+
+/**
+ * v1.9: 단말 전용 키 비교 — need 가 비어 있으면 통과(하위 호환).
+ * 길이·시간 차이로 값을 알아내기 어렵게 끝까지 비교한다.
+ */
+function kioskKeyOk_(need, got) {
+  var a = String(need == null ? '' : need).trim();
+  var b = String(got == null ? '' : got).trim();
+  if (!a) { return true; }
+  if (!b || a.length !== b.length) { return false; }
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) { diff |= (a.charCodeAt(i) ^ b.charCodeAt(i)); }
+  return diff === 0;
 }
 
 /** 직원 시트 데이터 행 배열에서 토큰으로 직원 찾기 */
@@ -1112,6 +1140,13 @@ function handlePunch_(payload, ctx) {
   var token = parseQrPayload_(payload.qr || payload.token || '');
   if (!token) { return fail_('BAD_QR', 'QR을 읽을 수 없습니다.'); }
 
+  // v1.9: 단말 전용 키 — 서버에 KIOSK_KEY 가 있을 때만 검사한다(없으면 예전과 똑같이 통과).
+  //   QR 카드를 집에서 찍어도 회사 태블릿이 아니면 서버가 거부한다.
+  var needKiosk = String((cfg && cfg.KIOSK_KEY) || '').trim();
+  if (needKiosk && !kioskKeyOk_(needKiosk, payload.kioskKey)) {
+    return fail_('BAD_KIOSK', '이 단말에서는 打刻할 수 없습니다. (단말 키 불일치 — 관리자에게 문의)');
+  }
+
   var emp = employeeFromRows_(ctx.rows || [], token);
   if (!emp) { return fail_('UNKNOWN_QR', '등록되지 않은 QR입니다.'); }
   if (!emp.active) { return fail_('INACTIVE', '사용이 중지된 카드입니다.'); }
@@ -1243,6 +1278,12 @@ function doPost(e) {
     } else if (action === 'setDayStatus') {
       // v1.8: 하루 근태 구분(年休·欠勤 등) 저장 — 관리자 키 필요
       out = withLock_(function () { return setDayStatusApi_(p); });
+    } else if (action === 'setEmpMeta') {
+      // v1.9: 직원별 급여 조건 저장 — 관리자 키 필요
+      out = withLock_(function () { return setEmpMetaApi_(p); });
+    } else if (action === 'setKioskKey') {
+      // v1.9: 단말 전용 키 저장·삭제 — 관리자 키 필요
+      out = withLock_(function () { return setKioskKeyApi_(p); });
     } else {
       out = fail_('UNKNOWN_ACTION', '알 수 없는 요청입니다: ' + action);
     }
@@ -1264,6 +1305,7 @@ function doGet(e) {
     else if (action === 'today') { out = todayApi_(p); }
     else if (action === 'monthly') { out = monthlyApi_(p); }
     else if (action === 'dayStatus') { out = dayStatusApi_(p); }
+    else if (action === 'empMeta') { out = empMetaApi_(p); }
     else { out = fail_('UNKNOWN_ACTION', '알 수 없는 요청입니다: ' + action); }
   } catch (err) {
     try { Logger.log('doGet SERVER_ERROR: ' + ((err && err.stack) || err)); } catch (eLog) {}
@@ -1307,7 +1349,8 @@ function health_() {
     ok: true, code: 'OK', version: CFG.VERSION,
     serverTimeJst: formatJst_(new Date()), timezone: 'Asia/Tokyo',
     requirePin: !!CFG.REQUIRE_PIN, savePhoto: false,
-    mailFrom: !!String(CFG.MAIL_FROM || '').trim()
+    mailFrom: !!String(CFG.MAIL_FROM || '').trim(),
+    kiosk: !!kioskKey_()          // v1.9: 단말 전용 키 검사 중인가(키 자체는 보내지 않는다)
   };
   try {
     var emp = sheet_(CFG.SHEET_EMPLOYEES);
@@ -1337,6 +1380,15 @@ function adminKey_() {
   } catch (e) { return ''; }
 }
 
+/** v1.9: 단말 전용 키 — CFG.KIOSK_KEY → 스크립트 속성 KIOSK_KEY → ''(=검사 안 함) */
+function kioskKey_() {
+  var k = String(CFG.KIOSK_KEY || '').trim();
+  if (k) { return k; }
+  try {
+    return String(PropertiesService.getScriptProperties().getProperty('KIOSK_KEY') || '').trim();
+  } catch (e) { return ''; }
+}
+
 /**
  * action=employees : 관리자 키가 있어야 응답한다. (토큰이 새면 대리打刻이 가능해지므로)
  *   ?action=employees&key=ADMIN_KEY
@@ -1346,13 +1398,16 @@ function employeesApi_(p) {
   if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
   if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
   var rows = readEmployeeRows_();
+  var meta = readEmpMetaAll_();      // v1.9: 급여 조건(없으면 {})
   return {
     ok: true, code: 'OK', version: CFG.VERSION,
     employees: rows.map(function (r) {
+      var id = String(r[0] == null ? '' : r[0]);
       return {
-        id: String(r[0] == null ? '' : r[0]), name: String(r[1] == null ? '' : r[1]),
+        id: id, name: String(r[1] == null ? '' : r[1]),
         email: String(r[2] == null ? '' : r[2]), pin: String(r[3] == null ? '' : r[3]),
-        token: String(r[4] == null ? '' : r[4]), active: isActive_(r[5])
+        token: String(r[4] == null ? '' : r[4]), active: isActive_(r[5]),
+        meta: meta[id] || null
       };
     })
   };
@@ -1754,7 +1809,8 @@ function readDayStatusesForPeriod_(startDate, endDate) {
   var sp = dayInfoParts_(startDate), ep = dayInfoParts_(endDate);
   if (!sp || !ep) { return out; }
   var y = sp.y, mo = sp.m;
-  for (var i = 0; i < 4; i++) {
+  // v1.9: 최대 14개월까지(연차 1년 치 + 여유). 예전엔 4개월이었다.
+  for (var i = 0; i < 14; i++) {
     var mm = (mo < 10 ? '0' : '') + mo;
     var part = readDayStatusesOfMonth_(y + '-' + mm);
     Object.keys(part).forEach(function (k) {
@@ -1807,6 +1863,26 @@ function dayStatusApi_(p) {
   if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
   if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
   var month = parseMonth_((p && p.month) || formatJst_(new Date()).slice(0, 7));
+  var fromRaw = String((p && (p.from || p.startDate)) || '').trim().slice(0, 10);
+  var toRaw = String((p && (p.to || p.endDate)) || '').trim().slice(0, 10);
+  if (fromRaw || toRaw) {
+    // v1.9: 기간 범위 읽기 — 연차 사용일수(年休·半休)를 1년 치에서 세기 위한 것
+    if (!dayInfoParts_(fromRaw) || !dayInfoParts_(toRaw)) {
+      return fail_('BAD_DATE', 'from·to 는 2026-12-15 형식으로 넣어 주세요.');
+    }
+    if (fromRaw > toRaw) { return fail_('BAD_DATE', 'from 이 to 보다 늦습니다.'); }
+    var rangeMap = readDayStatusesForPeriod_(fromRaw, toRaw);
+    var rangeEmp = String((p && (p.empId || p.id)) || '').trim();
+    if (rangeEmp) {
+      var onlyRange = {};
+      Object.keys(rangeMap).forEach(function (k) { if (k.indexOf(rangeEmp + '|') === 0) { onlyRange[k] = rangeMap[k]; } });
+      rangeMap = onlyRange;
+    }
+    return {
+      ok: true, code: 'OK', version: CFG.VERSION,
+      from: fromRaw, to: toRaw, dayStatuses: rangeMap, count: Object.keys(rangeMap).length
+    };
+  }
   if (!month) { return fail_('BAD_MONTH', '연월은 2026-12 형식으로 넣어 주세요.'); }
   var cd = normalizeClosingDay_((p && p.closingDay) != null ? p.closingDay : CFG.DEFAULT_CLOSING_DAY);
   var per = closingPeriod_(month, cd);
@@ -1851,6 +1927,152 @@ function setDayStatusApi_(p) {
     ok: true, code: 'OK', version: CFG.VERSION,
     empId: empId, date: date, dayStatus: w.record, cleared: isBlankDayRecord_(w.record),
     message: '근태 구분을 저장했습니다 — ' + date + ' ' + (w.record.status || '기록대로')
+  };
+}
+
+/* ------------------------------------------------------------------
+ * v1.9 — 직원별 급여 조건(給与条件) — 스크립트 속성 empmeta
+ *   empmeta = { "E001": { hireDate, payType, baseSalary, hourlyWage,
+ *                          monthlyScheduledHours, commuteNonTax, commuteTax, weeklyDays }, … }
+ *   시트 탭을 늘리 지 않는다(6탭 구조·setup() 재실행 불필요).
+ *   급여명세서·법정 연차 계산은 화면(admin.html · qr-tc-core.js)이 이 값으로 한다.
+ * ------------------------------------------------------------------ */
+
+var EMPMETA_KEY_ = 'empmeta';
+var PAY_TYPES_ = ['monthly', 'hourly'];
+
+function money0_(v) {
+  var n = Math.round(Number(v));
+  if (!isFinite(n) || n < 0) { return 0; }
+  return n;
+}
+
+/** 'YYYY-MM-DD' 만 (형식·달력 확인). 아니면 '' */
+function cleanDateStr_(v) {
+  var s = String(v == null ? '' : v).trim().slice(0, 10);
+  return dayInfoParts_(s) ? s : '';
+}
+
+/** 직원별 급여 조건 정리 — 화면(qr-tc-core.js)의 normalizeEmpMeta 와 같은 모양 */
+function normalizeEmpMeta_(o) {
+  o = o || {};
+  var base = money0_(o.baseSalary);
+  var wage = money0_(o.hourlyWage);
+  var pt = String(o.payType == null ? '' : o.payType).trim().toLowerCase();
+  if (PAY_TYPES_.indexOf(pt) < 0) { pt = (base > 0 && wage <= 0) ? 'monthly' : 'hourly'; }
+  var hours = Number(o.monthlyScheduledHours);
+  if (!isFinite(hours) || hours <= 0 || hours > 400) { hours = 160; }
+  hours = Math.round(hours * 100) / 100;
+  var wd = Math.round(Number(o.weeklyDays));
+  if (!isFinite(wd) || wd <= 0 || wd > 7) { wd = 5; }
+  return {
+    hireDate: cleanDateStr_(o.hireDate),
+    payType: pt,
+    baseSalary: base,
+    hourlyWage: wage,
+    monthlyScheduledHours: hours,
+    commuteNonTax: money0_(o.commuteNonTax),
+    commuteTax: money0_(o.commuteTax),
+    weeklyDays: wd
+  };
+}
+
+/** empmeta 전체 (없거나 깨져 있으면 {}) */
+function readEmpMetaAll_() {
+  try {
+    var raw = PropertiesService.getScriptProperties().getProperty(EMPMETA_KEY_);
+    if (!raw) { return {}; }
+    var obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object') { return {}; }
+    var out = {};
+    Object.keys(obj).forEach(function (id) {
+      var k = String(id == null ? '' : id).trim();
+      if (!k) { return; }
+      out[k] = normalizeEmpMeta_(obj[id]);
+    });
+    return out;
+  } catch (e) { return {}; }
+}
+
+/** 한 직원의 급여 조건 저장 — 반환 { ok, empId, meta } / 실패면 { ok:false, code } */
+function writeEmpMeta_(empId, meta) {
+  var id = String(empId == null ? '' : empId).trim();
+  if (!id) { return { ok: false, code: 'BAD_EMP' }; }
+  var all = readEmpMetaAll_();
+  var rec = normalizeEmpMeta_(meta);
+  all[id] = rec;
+  try {
+    PropertiesService.getScriptProperties().setProperty(EMPMETA_KEY_, JSON.stringify(all));
+  } catch (e) { return { ok: false, code: 'SAVE_FAILED', message: String(e) }; }
+  return { ok: true, empId: id, meta: rec };
+}
+
+/**
+ * action=empMeta : 직원별 급여 조건 전부 (관리자 키 · 읽기)
+ *   ?action=empMeta&key=ADMIN_KEY[&empId=E001]
+ */
+function empMetaApi_(p) {
+  var need = adminKey_();
+  if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
+  if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
+  var all = readEmpMetaAll_();
+  var empId = String((p && (p.empId || p.id)) || '').trim();
+  if (empId) {
+    var one = {};
+    if (all[empId]) { one[empId] = all[empId]; }
+    all = one;
+  }
+  return {
+    ok: true, code: 'OK', version: CFG.VERSION,
+    meta: all, count: Object.keys(all).length
+  };
+}
+
+/**
+ * action=setEmpMeta : 한 직원의 급여 조건 저장 (관리자 키 · POST)
+ *   body { action:'setEmpMeta', key, empId:'E001', hireDate:'2020-04-01', payType:'monthly',
+ *          baseSalary:220000, hourlyWage:0, monthlyScheduledHours:160,
+ *          commuteNonTax:10000, commuteTax:0, weeklyDays:5 }
+ *   meta 객체로 한번에 보내도 된다(meta:{…}).
+ */
+function setEmpMetaApi_(p) {
+  var need = adminKey_();
+  if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
+  if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
+  var empId = String((p && (p.empId || p.id)) || '').trim();
+  if (!empId) { return fail_('BAD_EMP', '사번을 확인하세요.'); }
+  var src = (p && p.meta && typeof p.meta === 'object') ? p.meta : p;
+  var hireRaw = String((src && src.hireDate) == null ? '' : src.hireDate).trim();
+  if (hireRaw && !cleanDateStr_(hireRaw)) {
+    return fail_('BAD_DATE', '입사일은 2020-04-01 형식으로 넣어 주세요.');
+  }
+  var w = writeEmpMeta_(empId, src);
+  if (!w.ok) { return fail_(w.code || 'SAVE_FAILED', '급여 조건을 저장하지 못했습니다.'); }
+  return {
+    ok: true, code: 'OK', version: CFG.VERSION, empId: empId, meta: w.meta,
+    message: empId + ' 급여 조건을 저장했습니다.'
+  };
+}
+
+/**
+ * action=setKioskKey : 단말 전용 키 저장·삭제 (관리자 키 · POST)
+ *   body { action:'setKioskKey', key:ADMIN_KEY, kioskKey:'…' }  — 빈 값이면 검사를 끈다(삭제).
+ */
+function setKioskKeyApi_(p) {
+  var need = adminKey_();
+  if (!need) { return fail_('NO_ADMIN_KEY', '서버에 ADMIN_KEY가 설정되지 않았습니다.'); }
+  if (String((p && p.key) || '') !== need) { return fail_('FORBIDDEN', '관리자 키가 맞지 않습니다.'); }
+  var v = String((p && (p.kioskKey || p.kk)) || '').trim();
+  if (v && !/^[A-Za-z0-9_-]{8,64}$/.test(v)) {
+    return fail_('BAD_KIOSK_KEY', '단말 키는 영문·숫자 8~64자입니다.');
+  }
+  try {
+    var sp = PropertiesService.getScriptProperties();
+    if (v) { sp.setProperty('KIOSK_KEY', v); } else { sp.deleteProperty('KIOSK_KEY'); }
+  } catch (e) { return fail_('SAVE_FAILED', '단말 키를 저장하지 못했습니다: ' + e); }
+  return {
+    ok: true, code: 'OK', version: CFG.VERSION, kiosk: !!v, kioskKeySet: !!v,
+    message: v ? '단말 키를 저장했습니다. (이제 그 키가 없는 打刻은 거부됩니다)' : '단말 키 검사를 생했습니다.'
   };
 }
 
@@ -2158,9 +2380,14 @@ function sendMail_(to, subject, body) {
 }
 
 function realCtx_() {
+  // v1.9: CFG.KIOSK_KEY 가 비어 있으면 스크립트 속성 KIOSK_KEY 를 쓴다(설정하면 단말 키 검사).
+  var cfg = {};
+  for (var k in CFG) { if (CFG.hasOwnProperty(k)) { cfg[k] = CFG[k]; } }
+  cfg.KIOSK_KEY = kioskKey_();
   return {
     rows: readEmployeeRows_(),
     now: new Date(),
+    cfg: cfg,
     lastPunch_: lastPunchFor_,
     appendLog_: appendLog_,
     appendShift_: appendShift_,
@@ -2626,7 +2853,7 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
-  t('설정: 버전 1.8.1', CFG.VERSION === '1.8.1');
+  t('설정: 버전 1.9.0', CFG.VERSION === '1.9.0');
   t('설정: 1일 소정근로 480분', CFG.WORK_MINUTES_PER_DAY === 480);
   t('설정: 휴게 자동 차감 없음(기본)', CFG.BREAK_MODE === 'none');
   t('설정: 월 60시간 초과 기준(3600분)', CFG.MONTH60_LIMIT_MIN === 3600);
@@ -3061,6 +3288,22 @@ function selfTest() {
     typeof writeDayStatus_ === 'function' && typeof setDayStatusApi_ === 'function' && typeof dayStatusApi_ === 'function');
   t('v1.8 근태: 빈 기록 판별', isBlankDayRecord_(normalizeDayRecord_({})) === true &&
     isBlankDayRecord_(normalizeDayRecord_({ status: '欠勤' })) === false);
+
+  // --- v1.9: 직원별 급여 조건 · 단말 키 · 기간 근태 읽기 ---
+  t('v1.9 설정: 단말 키 기본 비어 있음(검사 안 함)', typeof CFG.KIOSK_KEY === 'string');
+  var pm = normalizeEmpMeta_({ hireDate: '2020-04-01', baseSalary: '220000', weeklyDays: '5' });
+  t('v1.9 급여조건: 월급제·입사일·주5일', pm.hireDate === '2020-04-01' && pm.payType === 'monthly' &&
+    pm.baseSalary === 220000 && pm.weeklyDays === 5 && pm.monthlyScheduledHours === 160, JSON.stringify(pm));
+  t('v1.9 급여조건: 시급제는 시급이 있을 때', normalizeEmpMeta_({ hourlyWage: 1200 }).payType === 'hourly');
+  t('v1.9 급여조건: 이상값 정리', normalizeEmpMeta_({ hireDate: '2020-02-30', monthlyScheduledHours: 0, weeklyDays: 99 }).hireDate === '' &&
+    normalizeEmpMeta_({ monthlyScheduledHours: 0 }).monthlyScheduledHours === 160 &&
+    normalizeEmpMeta_({ weeklyDays: 99 }).weeklyDays === 5);
+  t('v1.9 단말키: 비교(비었으면 통과·같으면 통과·다르면 거부)', kioskKeyOk_('', 'x') === true &&
+    kioskKeyOk_('abc12345', 'abc12345') === true && kioskKeyOk_('abc12345', 'abc12346') === false &&
+    kioskKeyOk_('abc12345', '') === false);
+  t('v1.9 단말키: 저장·조회 함수 연결', typeof kioskKey_ === 'function' && typeof readEmpMetaAll_ === 'function' &&
+    typeof writeEmpMeta_ === 'function' && typeof empMetaApi_ === 'function' && typeof setEmpMetaApi_ === 'function' &&
+    typeof setKioskKeyApi_ === 'function');
 
   Logger.log(lines.join('\n'));
   return lines.join('\n');

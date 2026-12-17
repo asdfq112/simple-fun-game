@@ -8,10 +8,13 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>QR 打刻 / QR 출퇴근</title>
 <!--
-  index.html — 태블릿 키오스크 화면  v1.8.0 (v1.8은 화면 변화 없음 — 공통 로직만 갱신)
+  index.html — 태블릿 키오스크 화면  v1.9.0
   · 서버: Code.gs (Google Apps Script) — 설정 화면에서 /exec URL 입력
   · 라이브러리: lib/qr-tc-core.js (공통 로직), lib/jsQR.js (QR 인식, 오프라인 동작)
   · 앱 설치 불필요. 브라우저 전체화면(키오스크)으로 띄워 쓴다.
+  · v1.9.0: 단말 전용 키(KIOSK_KEY) — 설정 탭에 키 칸을 두고, 설정 QR에 함께 실린다.
+      키가 저장돼 있으면 打刻 요청에 kioskKey 를 같이 보낸다(서버가 맞는지 검사). 없으면 예전과 똑같다.
+      (회사 GPS 반경 제한은 지윤 님이 '하지 말라'고 해서 넣지 않았다)
   · v1.7.0: 직전 타각 취소(誤打刻取消) — 打刻 직후 결과 화면에 30초 동안 [방금 타각 취소] 버튼.
       누르면 서버 action=undoPunch 가 그 打刻을 되돌린다(본인 토큰 + 60초 이내만).
       화면 아무 데나 터치하면 곧바로 대기화면으로 돌아가 다음 사람이 쓸 수 있다.
@@ -244,6 +247,14 @@
       </div>
       <div class="set-status" id="queue-status"></div>
       <div>
+        <label for="set-kiosk" id="i-kiosk">端末キー（KIOSK_KEY）</label>
+        <input id="set-kiosk" type="text" class="mono" autocomplete="off" spellcheck="false">
+        <div class="set-note" id="i-kiosk-note"></div>
+      </div>
+      <div class="set-row">
+        <button id="btn-save-kiosk">端末キーを保存</button>
+      </div>
+      <div>
         <label for="set-pw" id="i-pw">管理パスワード変更</label>
         <input id="set-pw" type="password" inputmode="numeric" maxlength="12" autocomplete="new-password">
       </div>
@@ -269,7 +280,7 @@
   </div>
 </div>
 
-<script src="lib/qr-tc-core.js?v=1.8.0d"></script>
+<script src="lib/qr-tc-core.js?v=1.9.0"></script>
 <script src="lib/jsQR.js"></script>
 <script>
 (function () {
@@ -356,7 +367,10 @@
       pwChanged: 'パスワードを変更しました',
       cfgWarn: '設定が未完了です：管理設定(⚙)でURLを入れてください',
       netOk: '接続OK', netBad: 'オフライン',
-      soundOn: '🔊 音あり', soundOff: '🔇 消音', soundMute: '音を消す', soundUnmute: '音を出す'
+      soundOn: '🔊 音あり', soundOff: '🔇 消音', soundMute: '音を消す', soundUnmute: '音を出す',
+      kioskLabel: '端末キー（KIOSK_KEY）', kioskNote: '管理PCの設定QRに含まれます。空なら検査しません。',
+      kioskBtn: '端末キーを保存', kioskSaved: '端末キーを保存しました', kioskCleared: '端末キーを消しました（検査なし）',
+      badKiosk: 'この端末では打刻できません（端末キーが違います）。管理PCの設定QRを読み直してください。'
     },
     ko: {
       brand: 'QR 출퇴근',
@@ -435,11 +449,14 @@
       pwChanged: '비밀번호를 변경했습니다',
       cfgWarn: '설정 미완료: 관리 설정(⚙)에서 URL을 입력하세요',
       netOk: '연결 OK', netBad: '오프라인',
-      soundOn: '🔊 소리 켜짐', soundOff: '🔇 음소거', soundMute: '음소거로', soundUnmute: '소리 켜기'
+      soundOn: '🔊 소리 켜짐', soundOff: '🔇 음소거', soundMute: '음소거로', soundUnmute: '소리 켜기',
+      kioskLabel: '단말 키 (KIOSK_KEY)', kioskNote: '관리 PC의 설정 QR에 함께 들어 있습니다. 비우면 검사하지 않습니다.',
+      kioskBtn: '단말 키 저장', kioskSaved: '단말 키를 저장했습니다', kioskCleared: '단말 키를 지웠습니다 (검사 안 함)',
+      badKiosk: '이 단말에서는 타각할 수 없습니다 (단말 키 불일치). 관리 PC의 설정 QR을 다시 찍어 주세요.'
     }
   };
 
-  var LSK = { url: 'qrtc.url', lang: 'qrtc.lang', pw: 'qrtc.adminPw', cam: 'qrtc.cam', queue: 'qrtc.queue', sound: 'qrtc.sound', company: 'qrtc.company', location: 'qrtc.location' };
+  var LSK = { url: 'qrtc.url', lang: 'qrtc.lang', pw: 'qrtc.adminPw', cam: 'qrtc.cam', queue: 'qrtc.queue', sound: 'qrtc.sound', company: 'qrtc.company', location: 'qrtc.location', kiosk: 'qrtc.kiosk' };
   var DEFAULT_PW = '0000';
   var IDLE_TIMEOUT_MS = 90000;     // 스캔 화면 자동 복귀
   var RESULT_MS = 3000;            // 결과 화면 유지
@@ -473,6 +490,7 @@
     sound: true,            // v1.6: 打刻 효과음 (기본 켜짐)
     company: '',            // v1.6: 설정 QR로 받은 회사명·거점 (대기화면 표시)
     location: '',
+    kioskKey: '',           // v1.9: 단말 전용 키 (설정 QR·설정 화면) — 서버가 맞는지 검사한다
     lastActive: Date.now(),
     wakeState: ''
   };
@@ -502,6 +520,7 @@
     S.sound = lsGet(LSK.sound, 'on') !== 'off';
     S.company = lsGet(LSK.company, '');
     S.location = lsGet(LSK.location, '');
+    S.kioskKey = lsGet(LSK.kiosk, '');
     cam.deviceId = lsGet(LSK.cam, '');
   }
 
@@ -546,6 +565,9 @@
     $('i-lang').textContent = T('lang');
     $('i-set-note').textContent = T('setNote');
     if ($('btn-setup-scan')) { $('btn-setup-scan').textContent = T('setupScan'); }
+    if ($('i-kiosk')) { $('i-kiosk').textContent = T('kioskLabel'); }
+    if ($('i-kiosk-note')) { $('i-kiosk-note').textContent = T('kioskNote'); }
+    if ($('btn-save-kiosk')) { $('btn-save-kiosk').textContent = T('kioskBtn'); }
     $('i-pw').textContent = T('pwLabel');
     $('i-gate').textContent = T('gate');
     $('btn-test').textContent = T('test');
@@ -631,7 +653,9 @@
       if (!S.queue.length) { return Promise.resolve(); }
       if (deadline && Date.now() > deadline) { return Promise.resolve(); }   // 시간 다 됨 — 나머지는 다음에
       var item = S.queue[0];
-      return apiPost({ action: 'punch', qr: item.qr, offlineAt: item.at, ts: new Date().toISOString() })
+      var payload = { action: 'punch', qr: item.qr, offlineAt: item.at, ts: new Date().toISOString() };
+      if (S.kioskKey) { payload.kioskKey = S.kioskKey; }
+      return apiPost(payload)
         .then(function () {
           S.queue.shift(); moved++; saveQueue();
           return step();
@@ -946,6 +970,7 @@
       qr: QRTC.makeQrPayload(token),
       ts: new Date().toISOString()
     };
+    if (S.kioskKey) { payload.kioskKey = S.kioskKey; }      // v1.9: 단말 전용 키(설정했을 때만)
     // 큐가 남아 있으면 먼저 비운다 — 출근/퇴근 순서가 뒤바뀌지 않게 (최대 5초까지만)
     var pre = S.queue.length ? flushQueue(false, Date.now() + 5000) : Promise.resolve(0);
     pre.then(function () { return apiPost(payload); }).then(function (res) {
@@ -976,9 +1001,10 @@
       : (code === 'INACTIVE') ? T('inactive')
       : (code === 'SAVE_FAILED') ? T('saveFail')
       : (code === 'WRONG_PIN' || code === 'PIN_LOCKED') ? T('needServerUpdate')
+      : (code === 'BAD_KIOSK') ? T('badKiosk')
       : (code === 'BUSY') ? T('busyServer')
       : T('generic', { code: code || 'ERR' });
-    var retryable = (code !== 'SAVE_FAILED' && code !== 'UNKNOWN_QR' && code !== 'INACTIVE');
+    var retryable = (code !== 'SAVE_FAILED' && code !== 'UNKNOWN_QR' && code !== 'INACTIVE' && code !== 'BAD_KIOSK');
     showError(msg, retryable);
   }
 
@@ -1435,10 +1461,20 @@
   function openSettings() {
     $('set-url').value = S.url;
     $('set-lang').value = S.lang;
+    if ($('set-kiosk')) { $('set-kiosk').value = S.kioskKey || ''; }
     $('set-pw').value = '';
     $('set-status').textContent = '';
     show('settings');
     renderQueueChip();
+  }
+
+  /** v1.9: 단말 전용 키 저장 — 비우면 검사 안 함 */
+  function saveKiosk() {
+    var v = String($('set-kiosk') && $('set-kiosk').value || '').trim();
+    if (v && !QRTC.isKioskKey(v)) { $('set-status').textContent = '단말 키는 영문·숫자 8~64자입니다'; return; }
+    S.kioskKey = v;
+    lsSet(LSK.kiosk, v);
+    $('set-status').textContent = v ? T('kioskSaved') : T('kioskCleared');
   }
 
   /* ============================================================
@@ -1463,6 +1499,12 @@
     // v1.6: 회사명·거점이 함께 왔을 때만 바꾸고, 안 왔으면 기존 값을 그대로 둔다
     if (cfg.company) { S.company = cfg.company; lsSet(LSK.company, S.company); }
     if (cfg.location) { S.location = cfg.location; lsSet(LSK.location, S.location); }
+    // v1.9: 단말 전용 키가 함께 왔을 때만 바뀐다(안 왔으면 기존 키를 그대로 둔다)
+    if (cfg.kioskKey) {
+      S.kioskKey = cfg.kioskKey;
+      lsSet(LSK.kiosk, S.kioskKey);
+      if ($('set-kiosk')) { $('set-kiosk').value = S.kioskKey; }
+    }
     applyLang();
     updateCfgWarn();
     $('set-status').textContent = T('setupApplied', { u: cfg.url });
@@ -1567,6 +1609,7 @@
     $('gate-cancel').addEventListener('click', closeGate);
     $('gate-input').addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { gateOk(); } });
     $('btn-save-set').addEventListener('click', saveSettings);
+    if ($('btn-save-kiosk')) { $('btn-save-kiosk').addEventListener('click', saveKiosk); }
     $('btn-setup-scan').addEventListener('click', function () {
       S.pendingSetup = null;
       beginScan('setup');
@@ -1593,10 +1636,11 @@
     $('btn-reset').addEventListener('click', function () {
       if (!window.confirm(T('resetConfirm'))) { return; }
       lsDel(LSK.url); lsDel(LSK.lang); lsDel(LSK.pw); lsDel(LSK.cam); lsDel(LSK.queue);
-      lsDel(LSK.sound); lsDel(LSK.company); lsDel(LSK.location);
+      lsDel(LSK.sound); lsDel(LSK.company); lsDel(LSK.location); lsDel(LSK.kiosk);
       S.url = ''; S.lang = 'ja'; cam.deviceId = ''; S.queue = [];
-      S.sound = true; S.company = ''; S.location = '';
+      S.sound = true; S.company = ''; S.location = ''; S.kioskKey = '';
       $('set-url').value = ''; $('set-lang').value = 'ja'; $('set-pw').value = '';
+      if ($('set-kiosk')) { $('set-kiosk').value = ''; }
       applyLang();
       $('set-status').textContent = T('saved');
       updateCfgWarn();
