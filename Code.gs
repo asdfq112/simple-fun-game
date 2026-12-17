@@ -1,6 +1,6 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.9.2
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.9.4
  * ============================================================
  *  구성
  *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계" / "월별 합계" / "연도별 합계"
@@ -13,6 +13,19 @@
  *   3) 편집기에서 setup() 한 번 실행 → 탭·머리글·샘플 5명·서식 준비
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
+ *
+ *  v1.9.4 변경 (2026-12-17 지윤 님 요청: 근무집계에 휴게(분)·실근무(분) 열)
+ *   1. 근무집계 탭에 **휴게(분)**(J열)과 **실근무(분)**(K열)을 더했다 — 맨 오른쪽이라 기존 9열(A~I)과 데이터는 그대로다.
+ *      실근무(분) = 근무시간(분) − 휴게(분) (0 아래로는 내려가지 않는다).
+ *   2. 휴게(분) 계산 규칙은 화면(qr-tc-core.js)과 같다 — 날짜별 보정(dayst:<연월> breakMinutes)이 있으면
+ *      그 값(0 포함), 없으면 CFG.BREAK_MODE 자동 차감(기본 'emp' = 직원별 기본 휴게, 근무 6시간 초과 시).
+ *      직원별 기본 휴게는 empmeta(defaultBreakMinutes), 없으면 CFG.BREAK_MINUTES(60).
+ *   3. 값은 다음 때 자동으로 다시 적힌다: 퇴근 打刻(closeShift_) · 관리자 보정(correct) ·
+ *      날짜별 휴게 보정(setDayStatus) · 직원 기본 휴게 변경(setEmpMeta) · refreshTotals() · setup().
+ *      기존 근무집계 줄은 setup() 또는 refreshTotals() 를 한 번 실행하면 휴게·실근무가 채워진다(데이터는 그대로).
+ *   4. 합계 탭(직원별·월별·연도별)에 **총 휴게(분)**·**총 실근무(분)** 열을 더했다.
+ *      기존 '총 근무시간(분)'은 예전처럼 근무시간(분)(F) 합계다 — 숫자가 갑자기 바뀌지 않게 두었다.
+ *   5. 시트 머리글은 setup()/refreshTotals() 가 자동으로 넓힌다(기존 데이터 보존). Code.gs 1.9.4 필요.
  *
  *  v1.9.2 변경 (2026-12-17 지윤 님 요청: 휴게시간 — 기본 1시간 · 직원별 · 관리자 보정)
  *   1. 일별 근태 구분(dayst:<YYYY-MM>)에 breakMinutes(휴게 보정 분)를 같이 저장한다.
@@ -181,15 +194,17 @@ var CFG = {
   MONTH60_LIMIT_MIN: 3600,         // v1.8: 월 잔업 60시간 초과 기준(분) — 月60H超時
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
   KIOSK_KEY: '',                   // v1.9: 비우면 "스크립트 속성 KIOSK_KEY". 설정하면 action=punch 에 kioskKey 가 필요
-  VERSION: '1.9.2'
+  VERSION: '1.9.4'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
 var LOG_HEADER = ['일시(JST)', '사번', '이름', '구분'];                                   // v1.2: 4열
-var WORK_HEADER = ['근무일', '사번', '이름', '출근시각', '퇴근시각', '근무시간(분)', '근무시간(시간)', '연도', '연월'];   // v1.2.1: 근무시간 분 단위 / v1.3: 연도·연월 추가
-var TOTAL_HEADER = ['사번', '이름', '총 근무횟수', '총 근무시간(분)', '총 근무시간(시간)'];            // v1.2.1: 총 근무시간(분) 추가
-var MONTH_HEADER = ['연월', '사번', '이름', '근무횟수', '총 근무시간(분)', '총 근무시간(시간)'];        // v1.3: 월별 합계
-var YEAR_HEADER = ['연도', '사번', '이름', '근무횟수', '총 근무시간(분)', '총 근무시간(시간)'];         // v1.3: 연도별 합계
+var WORK_HEADER = ['근무일', '사번', '이름', '출근시각', '퇴근시각', '근무시간(분)', '근무시간(시간)', '연도', '연월', '휴게(분)', '실근무(분)'];   // v1.2.1: 근무시간 분 단위 / v1.3: 연도·연월 / v1.9.4: 휴게(분)·실근무(분)
+var WORK_COL_BREAK = 10;            // J열 — 휴게(분)
+var WORK_COL_NET = 11;              // K열 — 실근무(분) = 근무시간(분) − 휴게(분)
+var TOTAL_HEADER = ['사번', '이름', '총 근무횟수', '총 근무시간(분)', '총 근무시간(시간)', '총 휴게(분)', '총 실근무(분)'];  // v1.9.4: 휴게·실근무 합계
+var MONTH_HEADER = ['연월', '사번', '이름', '근무횟수', '총 근무시간(분)', '총 근무시간(시간)', '총 휴게(분)', '총 실근무(분)'];  // v1.9.4
+var YEAR_HEADER = ['연도', '사번', '이름', '근무횟수', '총 근무시간(분)', '총 근무시간(시간)', '총 휴게(분)', '총 실근무(분)'];   // v1.9.4
 
 /* ============================================================
  * 1. 순수 로직 (Apps Script API를 쓰지 않는다 → Node에서 단위 테스트함)
@@ -691,6 +706,20 @@ function periodMinutesFormula_(periodCol, rn) {
 /** 기간별 표의 '총 근무시간(시간)' 수식 — 분÷60 (v1.3) */
 function periodHoursFormula_(rn) {
   return '=IF($E' + rn + '="", "", ROUND($E' + rn + ' / 60, 2))';
+}
+
+/** 기간별 표의 '총 휴게(분)' 수식 — SUMIFS · 근무집계 J열 (v1.9.4) */
+function periodBreakFormula_(periodCol, rn) {
+  var q = "'" + CFG.SHEET_WORK + "'";
+  return '=SUMIFS(' + q + '!$J:$J, ' + q + '!$B:$B, $B' + rn + ', ' +
+    q + '!$' + periodCol + ':$' + periodCol + ', $A' + rn + ')';
+}
+
+/** 기간별 표의 '총 실근무(분)' 수식 — SUMIFS · 근무집계 K열 (v1.9.4) */
+function periodNetFormula_(periodCol, rn) {
+  var q = "'" + CFG.SHEET_WORK + "'";
+  return '=SUMIFS(' + q + '!$K:$K, ' + q + '!$B:$B, $B' + rn + ', ' +
+    q + '!$' + periodCol + ':$' + periodCol + ', $A' + rn + ')';
 }
 
 /* ------------------------------------------------------------------
@@ -1533,6 +1562,13 @@ function correctApi_(p) {
     return fail_('SAVE_FAILED', '근무집계 저장에 실패했습니다: ' + eWork);
   }
 
+  // v1.9.4: 그 줄의 휴게(분)·실근무(분)도 지금 설정(날짜별 보정 > 직원 기본 휴게)으로 다시 적는다
+  var breakWarn = '';
+  try {
+    var cb = (plan.minutes == null) ? { brk: '', net: '' } : breakForWork_(empId, plan.workDate, plan.minutes);
+    sh.getRange(plan.sheetRow, WORK_COL_BREAK, 1, 2).setValues([[cb.brk, cb.net]]);
+  } catch (eBrk) { breakWarn = 'break: ' + eBrk; }
+
   // 打刻로그 — 보정했다는 사실을 남긴다 (원래 打刻 줄은 지우지 않는다)
   var memo = String((p && (p.memo || p.reason)) || '').trim().slice(0, 120);
   var noteText = '관리자 보정 — ' + (memo || '이유 미기재') + ' (기록 ' + formatJst_(new Date()) + ')';
@@ -1545,6 +1581,7 @@ function correctApi_(p) {
   } catch (eLog) { /* 로그를 못 남겨도 근무집계 보정은 살린다 */ }
 
   var warnings = plan.warnings.slice();
+  if (breakWarn) { warnings.push(breakWarn); }
   if (!logSaved) { warnings.push('log: 打刻로그에 보정 기록을 남기지 못했습니다.'); }
   try { ensurePeriodRows_(plan.timeJst); } catch (ePeriod) { warnings.push('period: ' + ePeriod); }
 
@@ -1766,6 +1803,50 @@ function normalizeBreakMinutes_(v) {
   return n;
 }
 
+/** 휴게 차감 모드 — 'none' 'b45' 'b60' 'legal' 'emp'. 빈 값·모르는 값은 CFG.BREAK_MODE(기본 'emp') */
+var BREAK_MODES_ = ['none', 'b45', 'b60', 'legal', 'emp'];
+var BREAK_MODE_ALIAS_ = { fixed60: 'emp', fixed: 'emp', custom: 'emp', peremp: 'emp', empdefault: 'emp' };
+function normalizeBreakMode_(v) {
+  var dflt = (BREAK_MODES_.indexOf(String(CFG.BREAK_MODE || '').trim().toLowerCase()) >= 0) ? String(CFG.BREAK_MODE).trim().toLowerCase() : 'emp';
+  var s = String(v == null ? '' : v).trim().toLowerCase();
+  if (!s) { return dflt; }
+  if (BREAK_MODES_.indexOf(s) >= 0) { return s; }
+  return BREAK_MODE_ALIAS_[s] || dflt;
+}
+
+/**
+ * v1.9.4: 그 날 차감할 휴게(분) — 화면(qr-tc-core.js breakMinutesFor)과 **같은 규칙** (순수 함수).
+ *   breakMinutesFor_(540, 'emp', 60)      → 60   (6시간 초과 → 직원 기본 60분)
+ *   breakMinutesFor_(420, 'emp', 30)      → 30   (문경아 님 같은 30분 직원)
+ *   breakMinutesFor_(300, 'emp', 60)      → 0    (6시간 이하 — 필요하면 날짜별 보정으로)
+ *   breakMinutesFor_(540, 'emp', 60, 0)   → 0    (그 날 보정 0분이 우선)
+ *   breakMinutesFor_(540, 'none', 60, 90) → 90   (보정이 있으면 모드와 상관없이 그 값)
+ *   breakMinutesFor_(30, 'none', 60, 90)  → 30   (보정이 근무보다 크면 실근무 0까지만)
+ */
+function breakMinutesFor_(workedMin, mode, empBreakMin, overrideBreakMin) {
+  var w = Number(workedMin) || 0;
+  if (w < 0) { w = 0; }
+  var ov = normalizeBreakOverride_(overrideBreakMin);
+  if (ov != null) { return ov > w ? Math.round(w) : ov; }
+  if (mode == null || mode === '') { return 0; }        // 모드를 주지 않은 옛 호출 = 차감 없음
+  var m = normalizeBreakMode_(mode);
+  if (m === 'b45') { return w > 360 ? 45 : 0; }
+  if (m === 'b60') { return w > 480 ? 60 : 0; }
+  if (m === 'legal') { return w > 480 ? 60 : (w > 360 ? 45 : 0); }
+  if (m === 'emp') { return w > 360 ? normalizeBreakMinutes_(empBreakMin) : 0; }
+  return 0;
+}
+
+/** v1.9.4: 실근무(분) = 근무시간(분) − 휴게(분). 근무시간이 없으면 '' (순수) */
+function netWorkMinutes_(workedMin, brk) {
+  if (workedMin == null || String(workedMin).trim() === '') { return ''; }
+  var w = Number(workedMin);
+  if (!isFinite(w) || w < 0) { return ''; }
+  var b = Math.round(Number(brk));
+  if (!isFinite(b) || b < 0) { b = 0; }
+  return Math.max(0, Math.round(w) - b);
+}
+
 function isBlankDayRecord_(r) {
   return !r || (!r.status && !r.lateEarlyMin && !r.outingMin && !r.memo && r.breakMinutes == null);
 }
@@ -1956,11 +2037,16 @@ function setDayStatusApi_(p) {
     memo: p && p.memo
   });
   if (!w.ok) { return fail_(w.code || 'SAVE_FAILED', '근태 구분을 저장하지 못했습니다.'); }
+  // v1.9.4: 그 날 근무집계 줄의 휴게(분)·실근무(분)를 새 보정값으로 다시 적는다
+  var workRowsFixed = 0;
+  try { resetBreakEnv_(); workRowsFixed = recalcWorkBreaks_({ empId: empId, date: date }); } catch (eBrk) { workRowsFixed = -1; }
   var breakText = (w.record.breakMinutes == null) ? '' : (' · 휴게 ' + w.record.breakMinutes + '분');
   return {
     ok: true, code: 'OK', version: CFG.VERSION,
     empId: empId, date: date, dayStatus: w.record, cleared: isBlankDayRecord_(w.record),
-    message: '근태 구분을 저장했습니다 — ' + date + ' ' + (w.record.status || '기록대로') + breakText
+    workRowsFixed: Math.max(0, workRowsFixed),
+    message: '근태 구분을 저장했습니다 — ' + date + ' ' + (w.record.status || '기록대로') + breakText +
+      (workRowsFixed > 0 ? (' (근무집계 휴게·실근무 ' + workRowsFixed + '줄 갱신)') : '')
   };
 }
 
@@ -2083,9 +2169,14 @@ function setEmpMetaApi_(p) {
   }
   var w = writeEmpMeta_(empId, src);
   if (!w.ok) { return fail_(w.code || 'SAVE_FAILED', '급여 조건을 저장하지 못했습니다.'); }
+  // v1.9.4: 기본 휴게시간이 바뀌었을 수 있으니 그 직원 근무집계 줄의 휴게(분)·실근무(분)를 다시 계산한다
+  var workRowsFixed = 0;
+  try { resetBreakEnv_(); workRowsFixed = recalcWorkBreaks_({ empId: empId }); } catch (eBrk) { workRowsFixed = -1; }
   return {
     ok: true, code: 'OK', version: CFG.VERSION, empId: empId, meta: w.meta,
-    message: empId + ' 급여 조건을 저장했습니다.'
+    workRowsFixed: Math.max(0, workRowsFixed),
+    message: empId + ' 급여 조건을 저장했습니다.' +
+      (workRowsFixed > 0 ? (' (근무집계 휴게·실근무 ' + workRowsFixed + '줄 갱신)') : '')
   };
 }
 
@@ -2245,6 +2336,87 @@ function readWorkRowsForDate_(dateStr, n) {
   return out;
 }
 
+/**
+ * v1.9.4 — 근무집계의 휴게 계산에 쓰는 설정 (한 번의 실행 동안만 캐시).
+ *   emp  : 사번 → 직원 기본 휴게(분) — empmeta.defaultBreakMinutes, 없으면 CFG.BREAK_MINUTES
+ *   day  : '연월' → { '사번|날짜': 보정분 } — dayst:<연월> 에서 그 달만 읽어 둔다
+ */
+var _breakEnv_ = null;
+function breakEnv_() {
+  if (_breakEnv_) { return _breakEnv_; }
+  var emp = {};
+  var all = readEmpMetaAll_();
+  Object.keys(all).forEach(function (id) {
+    emp[id] = normalizeBreakMinutes_(all[id] && all[id].defaultBreakMinutes);
+  });
+  _breakEnv_ = { mode: normalizeBreakMode_(CFG.BREAK_MODE), emp: emp, day: {} };
+  return _breakEnv_;
+}
+
+/** v1.9.4: 그 직원·그 날의 휴게 보정값 (dayst:<연월> — 없으면 null = 자동) */
+function breakOverrideOf_(empId, dateStr) {
+  var env = breakEnv_();
+  var month = dayStatusMonthOf_(dateStr);
+  var key = dayStatusKey_(empId, dateStr);
+  if (!month || !key) { return null; }
+  if (!env.day[month]) {
+    var map = readDayStatusesOfMonth_(month);
+    var flat = {};
+    Object.keys(map).forEach(function (k) { flat[k] = map[k].breakMinutes; });
+    env.day[month] = flat;
+  }
+  var v = env.day[month][key];
+  return (v == null) ? null : v;
+}
+
+/** v1.9.4: 근무집계 한 줄의 휴게(분)·실근무(분) — { brk, net, override } */
+function breakForWork_(empId, dateStr, workedMin) {
+  var env = breakEnv_();
+  var id = String(empId == null ? '' : empId).trim();
+  var empMin = env.emp[id];
+  var ov = breakOverrideOf_(id, dateStr);
+  var brk = breakMinutesFor_(workedMin, env.mode, empMin, ov);
+  return { brk: brk, net: netWorkMinutes_(workedMin, brk), override: ov };
+}
+
+/** v1.9.4: 설정(휴게 모드·직원 기본·날짜 보정)이 바뀌면 캐시를 버려 다음 계산이 새 값을 읽게 한다 */
+function resetBreakEnv_() { _breakEnv_ = null; }
+
+/**
+ * v1.9.4: 근무집계의 휴게(분)·실근무(분)를 다시 계산해 적는다.
+ *   opts = { empId:'E001', date:'2026-12-15' } — 둘 다 없으면 전체 줄.
+ *   근무시간(분)이 빈 줄(미퇴근·출근만)은 둘 다 빈칸으로 둔다.
+ * 반환: 바뀐 줄 수 (0이면 쓰지 않는다)
+ */
+function recalcWorkBreaks_(opts) {
+  opts = opts || {};
+  var onlyEmp = String(opts.empId == null ? '' : opts.empId).trim();
+  var onlyDate = String(opts.date == null ? '' : opts.date).trim().slice(0, 10);
+  var sh = sheet_(CFG.SHEET_WORK);
+  var last = sh.getLastRow();
+  if (last < 2) { return 0; }
+  var vals = sh.getRange(2, 1, last - 1, WORK_HEADER.length).getValues();
+  var out = [], changed = 0;
+  for (var i = 0; i < vals.length; i++) {
+    var r = vals[i] || [];
+    var id = String(r[1] == null ? '' : r[1]).trim();
+    var day = cellToJstString_(r[0]).slice(0, 10);
+    var keepB = (r[WORK_COL_BREAK - 1] == null) ? '' : r[WORK_COL_BREAK - 1];
+    var keepN = (r[WORK_COL_NET - 1] == null) ? '' : r[WORK_COL_NET - 1];
+    if (!id || !day || (onlyEmp && id !== onlyEmp) || (onlyDate && day !== onlyDate)) { out.push([keepB, keepN]); continue; }
+    var worked = durationTextToMinutes_(r[5]);
+    var brk = '', net = '';
+    if (worked != null) {
+      var b = breakForWork_(id, day, worked);
+      brk = b.brk; net = b.net;
+    }
+    if (String(keepB) !== String(brk) || String(keepN) !== String(net)) { changed++; }
+    out.push([brk, net]);
+  }
+  if (changed) { sh.getRange(2, WORK_COL_BREAK, out.length, 2).setValues(out); }
+  return changed;
+}
+
 /** 그 직원의 가장 마지막 로그 (아래에서 위로) — 취소된 줄은 건너뛴다(v1.7) */
 function lastPunchFor_(empId) {
   var rows = readLogTail_(400);
@@ -2316,6 +2488,7 @@ function undoWork_(empId, kind, timeJst) {
         return 'removed';
       }
       sh.getRange(row, 5, 1, 3).setValues([['', '', '']]);
+      sh.getRange(row, WORK_COL_BREAK, 1, 2).setValues([['', '']]);   // v1.9.4: 휴게·실근무도 지운다
       return 'reopened';
     }
   }
@@ -2368,6 +2541,9 @@ function closeShift_(rec) {
       var d = workDuration_(inStr, rec.timeJst);
       var row = start + i;
       sh.getRange(row, 5, 1, 3).setValues([[rec.timeJst, d ? d.minutes : '', d ? d.hours : '']]);
+      // v1.9.4: 그 줄의 휴게(분)·실근무(분)도 같이 적는다(날짜별 보정·직원 기본 휴게 지금 설정으로)
+      var b = d ? breakForWork_(rec.id, shiftDate_(rec.timeJst), d.minutes) : null;
+      sh.getRange(row, WORK_COL_BREAK, 1, 2).setValues([[b ? b.brk : '', b ? b.net : '']]);
       return { matched: true, row: row, minutes: d ? d.minutes : null, hours: d ? d.hours : null };
     }
   }
@@ -2495,8 +2671,11 @@ function setup() {
   work.getRange('F2:F').setNumberFormat('0');       // 근무시간(분) 정수
   work.getRange('G2:G').setNumberFormat('0.00');    // 근무시간(시간) 소수 둘째 자리
   work.getRange('H2:I').setNumberFormat('@');       // 연도·연월 글자 그대로 (v1.3)
+  work.getRange('J2:K').setNumberFormat('0');       // 휴게(분)·실근무(분) 정수 (v1.9.4)
   work.setFrozenRows(1);
   var periodFilled = (work.getLastRow() > 1) ? migrateWorkPeriods_(work) : 0;   // v1.3: 연도·연월 빈칸 채우기
+  resetBreakEnv_();
+  var breakFilled = (work.getLastRow() > 1) ? recalcWorkBreaks_({}) : 0;         // v1.9.4: 휴게(분)·실근무(분) 채우기
 
   // --- 직원별 합계 탭 (v1.2 신규, 수식) ---
   var totalRows = syncTotals_(ss);
@@ -2509,7 +2688,8 @@ function setup() {
     '줄, 연도별 ' + yearRows + '줄.' +
     (migrated ? ' (打刻로그를 4열로 정리했습니다)' : '') +
     (workConverted ? ' (근무집계 근무시간 ' + workConverted + '줄을 분 단위로 바꿨습니다)' : '') +
-    (periodFilled ? ' (근무집계 연도·연월 ' + periodFilled + '줄을 채웠습니다)' : '');
+    (periodFilled ? ' (근무집계 연도·연월 ' + periodFilled + '줄을 채웠습니다)' : '') +
+    (breakFilled ? ' (근무집계 휴게·실근무 ' + breakFilled + '줄을 채웠습니다)' : '');
   Logger.log(msg);
   return msg;
 }
@@ -2520,10 +2700,15 @@ function setup() {
  */
 function refreshTotals() {
   var ss = ss_();
+  // v1.9.4: 근무집계의 휴게(분)·실근무(분)도 지금 설정으로 다시 계산한다
+  resetBreakEnv_();
+  var b = 0;
+  try { b = recalcWorkBreaks_({}); } catch (eB) { b = -1; }
   var n = syncTotals_(ss);
   var m = syncPeriodTotals_(ss, 'month');
   var y = syncPeriodTotals_(ss, 'year');
-  var msg = '합계 ' + n + '명, 월별 ' + m + '줄, 연도별 ' + y + '줄 갱신.';
+  var msg = '합계 ' + n + '명, 월별 ' + m + '줄, 연도별 ' + y + '줄 갱신.' +
+    (b > 0 ? (' 근무집계 휴게·실근무 ' + b + '줄 다시 계산.') : '');
   Logger.log(msg);
   return msg;
 }
@@ -2583,7 +2768,9 @@ function syncTotals_(ss) {
       id, name,
       '=COUNTIFS(' + q + '!$B:$B, $A' + rn + ', ' + q + '!$E:$E, "<>")',
       '=SUMIF(' + q + '!$B:$B, $A' + rn + ', ' + q + '!$F:$F)',
-      '=IF($D' + rn + '="", "", ROUND($D' + rn + ' / 60, 2))'
+      '=IF($D' + rn + '="", "", ROUND($D' + rn + ' / 60, 2))',
+      '=SUMIF(' + q + '!$B:$B, $A' + rn + ', ' + q + '!$J:$J)',    // v1.9.4: 총 휴게(분)
+      '=SUMIF(' + q + '!$B:$B, $A' + rn + ', ' + q + '!$K:$K)'     // v1.9.4: 총 실근무(분)
     ]);
   }
   if (values.length) {
@@ -2593,6 +2780,7 @@ function syncTotals_(ss) {
   tot.getRange('C2:C').setNumberFormat('0');
   tot.getRange('D2:D').setNumberFormat('0');        // 총 근무시간(분)
   tot.getRange('E2:E').setNumberFormat('0.00');     // 총 근무시간(시간)
+  tot.getRange('F2:G').setNumberFormat('0');        // 총 휴게(분)·총 실근무(분) (v1.9.4)
   return values.length;
 }
 
@@ -2638,6 +2826,7 @@ function syncPeriodTotals_(ss, kind) {
   sh.getRange('D2:D').setNumberFormat('0');           // 근무횟수
   sh.getRange('E2:E').setNumberFormat('0');           // 총 근무시간(분)
   sh.getRange('F2:F').setNumberFormat('0.00');        // 총 근무시간(시간)
+  sh.getRange('G2:H').setNumberFormat('0');           // 총 휴게(분)·총 실근무(분) (v1.9.4)
 
   var values = [];
   for (var p = 0; p < periods.length; p++) {
@@ -2647,7 +2836,9 @@ function syncPeriodTotals_(ss, kind) {
         periods[p], emps[e].id, emps[e].name,
         periodCountFormula_(periodCol, rn),
         periodMinutesFormula_(periodCol, rn),
-        periodHoursFormula_(rn)
+        periodHoursFormula_(rn),
+        periodBreakFormula_(periodCol, rn),        // v1.9.4: 총 휴게(분)
+        periodNetFormula_(periodCol, rn)           // v1.9.4: 총 실근무(분)
       ]);
     }
   }
@@ -2888,7 +3079,7 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
-  t('설정: 버전 1.9.2', CFG.VERSION === '1.9.2');
+  t('설정: 버전 1.9.4', CFG.VERSION === '1.9.4');
   t('설정: 1일 소정근로 480분', CFG.WORK_MINUTES_PER_DAY === 480);
   t('설정: 휴게 자동 차감 기본 = 직원별(emp)·60분', CFG.BREAK_MODE === 'emp' && CFG.BREAK_MINUTES === 60);
   t('설정: 월 60시간 초과 기준(3600분)', CFG.MONTH60_LIMIT_MIN === 3600);
@@ -2900,11 +3091,23 @@ function selfTest() {
   t('설정: 오프라인 補記 허용 창(3일·10분)', CFG.OFFLINE_MAX_AGE_MIN === 4320 && CFG.OFFLINE_FUTURE_MIN === 10);
   t('설정: PIN 없이 打刻 (REQUIRE_PIN=false)', CFG.REQUIRE_PIN === false);
   t('설정: 打刻로그 4열', LOG_HEADER.length === 4 && LOG_HEADER.join(',') === '일시(JST),사번,이름,구분');
-  t('설정: 근무집계 9열 · 근무시간(분) · 연도·연월', WORK_HEADER.length === 9 &&
-    WORK_HEADER[5] === '근무시간(분)' && WORK_HEADER[7] === '연도' && WORK_HEADER[8] === '연월');
-  t('설정: 직원별 합계 5열 · 총 근무시간(분)', TOTAL_HEADER.length === 5 && TOTAL_HEADER[3] === '총 근무시간(분)');
-  t('설정: 월별 합계 6열', MONTH_HEADER.join(',') === '연월,사번,이름,근무횟수,총 근무시간(분),총 근무시간(시간)');
-  t('설정: 연도별 합계 6열', YEAR_HEADER.join(',') === '연도,사번,이름,근무횟수,총 근무시간(분),총 근무시간(시간)');
+  t('설정: 근무집계 11열 · 근무시간(분) · 연도·연월 · 휴게·실근무', WORK_HEADER.length === 11 &&
+    WORK_HEADER[5] === '근무시간(분)' && WORK_HEADER[7] === '연도' && WORK_HEADER[8] === '연월' &&
+    WORK_HEADER[9] === '휴게(분)' && WORK_HEADER[10] === '실근무(분)');
+  t('설정: 직원별 합계 7열 · 총 휴게·실근무(분)', TOTAL_HEADER.length === 7 && TOTAL_HEADER[3] === '총 근무시간(분)' &&
+    TOTAL_HEADER[5] === '총 휴게(분)' && TOTAL_HEADER[6] === '총 실근무(분)');
+  t('설정: 월별 합계 8열', MONTH_HEADER.join(',') === '연월,사번,이름,근무횟수,총 근무시간(분),총 근무시간(시간),총 휴게(분),총 실근무(분)');
+  t('설정: 연도별 합계 8열', YEAR_HEADER.join(',') === '연도,사번,이름,근무횟수,총 근무시간(분),총 근무시간(시간),총 휴게(분),총 실근무(분)');
+
+  // --- v1.9.4: 휴게(분)·실근무(분) 계산 (순수) — 화면(qr-tc-core.js)과 같은 규칙 ---
+  t('v1.9.4 휴게: 6시간 초과 → 직원 기본 60분', breakMinutesFor_(361, 'emp', 60) === 60 && breakMinutesFor_(540, 'emp', 60) === 60);
+  t('v1.9.4 휴게: 6시간 이하는 0분', breakMinutesFor_(360, 'emp', 60) === 0 && breakMinutesFor_(300, 'emp', 30) === 0);
+  t('v1.9.4 휴게: 30분 직원은 30분', breakMinutesFor_(420, 'emp', 30) === 30);
+  t('v1.9.4 휴게: 날짜별 보정이 우선(0분 포함)', breakMinutesFor_(540, 'none', 60, 90) === 90 && breakMinutesFor_(540, 'emp', 60, 0) === 0);
+  t('v1.9.4 휴게: 보정이 근무보다 크면 근무까지만', breakMinutesFor_(30, 'none', 60, 90) === 30);
+  t('v1.9.4 휴게: 차감 없음(none)·법정(legal)', breakMinutesFor_(540, 'none', 60) === 0 && breakMinutesFor_(400, 'legal', 60) === 45 && breakMinutesFor_(500, 'legal', 60) === 60);
+  t('v1.9.4 실근무: 근무 − 휴게', netWorkMinutes_(540, 60) === 480 && netWorkMinutes_(420, 30) === 390 && netWorkMinutes_(30, 90) === 0);
+  t('v1.9.4 실근무: 근무시간이 없으면 빈칸', netWorkMinutes_('', 60) === '' && netWorkMinutes_(null, 0) === '');
   t('설정: 기간 탭 이름', CFG.SHEET_MONTH === '월별 합계' && CFG.SHEET_YEAR === '연도별 합계');
   t('QR 파싱: PKL: 접두사 제거', parseQrPayload_('PKL:abcdef0123456789abcdef0123456789') === 'abcdef0123456789abcdef0123456789');
   t('QR 파싱: 이상한 문자열 거부', parseQrPayload_('hello world!') === '');
@@ -2996,6 +3199,10 @@ function selfTest() {
   t('연도 합계 수식: 연도(H열) 기준 SUMIFS', periodMinutesFormula_('H', 3) ===
     '=SUMIFS(\'근무집계\'!$F:$F, \'근무집계\'!$B:$B, $B3, \'근무집계\'!$H:$H, $A3)', periodMinutesFormula_('H', 3));
   t('기간 합계 시간 수식', periodHoursFormula_(2) === '=IF($E2="", "", ROUND($E2 / 60, 2))');
+  t('기간 합계 휴게·실근무 수식 (J·K열)', periodBreakFormula_('H', 3) ===
+    '=SUMIFS(\'근무집계\'!$J:$J, \'근무집계\'!$B:$B, $B3, \'근무집계\'!$H:$H, $A3)' &&
+    periodNetFormula_('I', 4) === '=SUMIFS(\'근무집계\'!$K:$K, \'근무집계\'!$B:$B, $B4, \'근무집계\'!$I:$I, $A4)',
+    periodBreakFormula_('H', 3) + ' | ' + periodNetFormula_('I', 4));
 
   // --- v1.5: 월별 마감표 (月次出勤簿) ---
   t('연월 검사: 2026-12만 통과', parseMonth_('2026-12') === '2026-12' && parseMonth_('2026-13') === '' &&
