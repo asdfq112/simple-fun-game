@@ -590,6 +590,24 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       </p>
     </div>
     <div class="card">
+      <h2>단말 전용 키 (KIOSK_KEY) <span class="muted">선택 · 집에서 QR 사진으로 打刻 막기</span></h2>
+      <p class="note" style="margin:0 0 10px">
+        키를 만들면 <b>서버(스크립트 속성 KIOSK_KEY)</b>에 저장되고, 회사 태블릿만 이 키를 들고 打刻합니다.
+        QR 카드를 집에서 찍은 사진은 키가 없어 서버가 거부합니다. 설정하지 않으면 예전과 똑같이 QR만으로 打刻됩니다.
+      </p>
+      <div class="row">
+        <input type="text" id="s-kiosk" class="mono" readonly style="flex:1;min-width:240px" placeholder="아직 없음 — [키 만들기]를 누르면 자동 생성">
+        <button class="btn primary" id="btn-kiosk-gen">키 만들기</button>
+        <button class="btn" id="btn-kiosk-save">서버에 저장</button>
+        <button class="btn danger" id="btn-kiosk-clear">검사 끄기</button>
+      </div>
+      <div class="muted" id="kiosk-msg" style="margin-top:8px"></div>
+      <p class="note">
+        새 태블릿은 아래 <b>설정 QR</b>에 키가 함께 실려 한 번에 들어갑니다(이미 쓰던 태블릿은 ⚙ 설정에서 키 칸에 붙여넣거나 설정 QR을 다시 찍으세요).
+        키를 바꾸면 그 전 키로 打刻하던 기기는 모두 거부되니, 바꿀 때는 설정 QR을 다시 찍어 주세요.
+      </p>
+    </div>
+    <div class="card">
       <h2>태블릿 설정 QR (새 기기 세팅)</h2>
       <p class="note">
         새 태블릿에서 긴 <code>/exec</code> 주소를 손으로 치지 않게, 지금 저장된 주소를 QR로 보여 줍니다.
@@ -609,24 +627,6 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
           <button class="btn small" id="btn-copy-setup-link">설정 링크 복사</button>
         </div>
       </div>
-    </div>
-    <div class="card">
-      <h2>단말 전용 키 (KIOSK_KEY) <span class="muted">선택 · 집에서 QR 사진으로 打刻 막기</span></h2>
-      <p class="note" style="margin:0 0 10px">
-        키를 만들면 <b>서버(스크립트 속성 KIOSK_KEY)</b>에 저장되고, 회사 태블릿만 이 키를 들고 打刻합니다.
-        QR 카드를 집에서 찍은 사진은 키가 없어 서버가 거부합니다. 설정하지 않으면 예전과 똑같이 QR만으로 打刻됩니다.
-      </p>
-      <div class="row">
-        <input type="text" id="s-kiosk" class="mono" readonly style="flex:1;min-width:240px" placeholder="아직 없음 — [키 만들기]를 누르면 자동 생성">
-        <button class="btn primary" id="btn-kiosk-gen">키 만들기</button>
-        <button class="btn" id="btn-kiosk-save">서버에 저장</button>
-        <button class="btn danger" id="btn-kiosk-clear">검사 끄기</button>
-      </div>
-      <div class="muted" id="kiosk-msg" style="margin-top:8px"></div>
-      <p class="note">
-        새 태블릿은 아래 <b>설정 QR</b>에 키가 함께 실려 한 번에 들어갑니다(이미 쓰던 태블릿은 ⚙ 설정에서 키 칸에 붙여넣거나 설정 QR을 다시 찍으세요).
-        키를 바꾸면 그 전 키로 打刻하던 기기는 모두 거부되니, 바꿀 때는 설정 QR을 다시 찍어 주세요.
-      </p>
     </div>
     <div class="card">
       <h2>이 페이지에 대해</h2>
