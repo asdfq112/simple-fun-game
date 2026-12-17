@@ -8,10 +8,19 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+JP:wght@400;500;700&display=swap">
 <!--
-  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.9.1
+  admin.html — 직원 등록 / QR 발급 / 인쇄  · v1.9.2
   · 이 페이지는 회사 PC에서만 열고, 직원에게 배포하지 않는다.
   · 명부와 토큰은 이 브라우저의 localStorage에만 저장된다. (서버로 보내지 않음)
   · 라이브러리: lib/qrcode-generator.js (QR 생성, 오프라인), lib/qr-tc-core.js (공통 로직)
+  · v1.9.2 (2026-12-17 지윤 님 요청): 휴게시간 — 기본 1시간 · 직원별 · 관리자 보정.
+      1) 기본 휴게시간을 60분으로. 근무 6시간 초과면 그 직원의 기본 휴게를 빼고 실근무를 센다
+         (6시간 이하는 차감하지 않으니 필요하면 그 날 보정으로 넣는다 — 화면에 그대로 적어 둔다).
+      2) 직원 등록/수정·급여 설정에 '기본 휴게시간(분)' 칸(기본 60, 0~240) — 문경아 님처럼 30분인 직원은 30으로.
+         empmeta(defaultBreakMinutes)에도 저장해 서버·다른 PC와 같이 쓴다.
+      3) 날짜별 보정 — '일별 근태 구분' 표의 휴게(분) 칸과 [보정] 창에서 그 날만 휴게시간을 적는다(0분 포함).
+         관리자 보정이 있으면 차감 모드와 상관없이 그 값이 우선이다.
+      4) 勤怠集計表에 休憩時間, 급여명세서 勤怠에 休憩時間/実勤務가 더해진다.
+      Code.gs(서버)도 1.9.2로 재배포해야 날짜별 휴게 보정이 서버에 남는다(시트 작업은 없음).
   · v1.9.1 (2026-12-17): 시급제 직원의 基本給이 0원으로 나오던 버그 수정.
       시급제는 基本給 = 시급÷60 × 所定内勤務時間(출근해서 일한 시간)으로 계산한다. 월급제만 월급을 그대로 쓴다.
       有給手当도 시급제 기준으로 맞춰 월급제에 시급을 같이 넣어도 두 번 지급되지 않는다.
@@ -30,7 +39,7 @@
       1) '일별 근태 구분' 카드 — 날짜별로 出勤/年休(有給)/半休/欠勤/特休/特無 와 遅早·外出(분) 메모.
          서버 action=setDayStatus (스크립트 속성 dayst:<YYYY-MM>) — 시트 탭을 늘리지 않는다.
       2) 月次出勤簿 상단에 사진과 같은 '勤怠集計表' 5×5 요약 박스 + 勤怠 열(그날 구분).
-         1일 소정 8시간(480분)·휴게 자동 차감 없음(설정에서 6h→45분/8h→60분)·월 60H 초과 기준.
+         1일 소정 8시간(480분)·월 60H 초과 기준. (v1.9.2부터 휴게는 직원별 기본 — 예전엔 차감 없음이 기본)
       3) 급여명세서 탭 — 지급·공제·근태·기사 4단 표, 법외 잔업(1.25)·60H초과(1.5)·심야(0.25)·휴일(1.35) 자동 계산,
          공제는 직접 입력, 차인지급액까지. A4 PDF/인쇄·CSV.
   · v1.7.0: 급여 마감일(締め日) · 심야(深夜) 시간 · 월 마감 잠금(締め処理).
@@ -350,7 +359,7 @@
     </div>
   </div>
   <span class="sp"></span>
-  <span class="chip-ver" id="ver-chip">v1.9.1 · 시급 기본급 수정</span>
+  <span class="chip-ver" id="ver-chip">v1.9.2 · 휴게시간</span>
   <button class="btn primary" id="btn-print">인쇄 / PDF 저장</button>
 </header>
 
@@ -388,6 +397,7 @@
         <label class="f">통근수당 비과세 <input type="text" id="f-commnon" inputmode="numeric" placeholder="0"></label>
         <label class="f">통근수당 과세 <input type="text" id="f-commtax" inputmode="numeric" placeholder="0"></label>
         <label class="f">주 소정근로일수 (기본 5) <input type="text" id="f-weekdays" inputmode="numeric" placeholder="5"></label>
+        <label class="f">기본 휴게시간 (분 · 6시간 초과 시) <input type="text" id="f-break" inputmode="numeric" placeholder="60"></label>
         <label class="f">연차 부여일수 (비우면 법정 자동) <input type="text" id="f-algrant" inputmode="decimal" placeholder="법정"></label>
       </div>
       <div class="muted" id="f-leave-hint" style="margin:6px 0 10px;font-size:12.5px;line-height:1.5"></div>
@@ -480,13 +490,15 @@
         <b>深夜</b>은 22:00~다음날 05:00 구간의 분(기록된 시각 그대로)이고, 할증률은 이 프로그램이 정하지 않습니다.
         <b>마감 확정</b>을 누르면 그 기간이 잠겨 <b>[보정]</b>이 막힙니다(해제하면 다시 보정할 수 있습니다).
         서버의 <code>action=monthly</code>(Code.gs v1.7.0 이상)가 <b>근무집계</b>·<b>打刻로그</b>를 읽어 만듭니다
-        (읽기만 하며, 설정 탭의 <b>관리자 키</b>가 필요). <b>휴게시간·잔업·유급 같은 회사 규정은 계산하지 않습니다</b> —
-        기록된 출근·퇴근·근무시간과 사실(未退勤·補記 등)만 적습니다. 평일/토·일·공휴일은 색과 「祝」로 구분합니다.
+        (읽기만 하며, 설정 탭의 <b>관리자 키</b>가 필요). 일별 표의 출근·퇴근·근무시간은 <b>打刻 기록 그대로</b>이고,
+        <b>勤怠集計表</b>의 실근무는 설정의 <b>휴게 차감</b>(기본: 직원별 기본 휴게 — 6시간 초과 시)과
+        <b>날짜별 휴게 보정</b>을 빼서 계산합니다. 할증률·유급 단가 같은 금액은 <b>급여명세서</b>에서 계산해
+        (<b>금액 산식은 회사 규정을 직접 입력·확인</b>), 평일/토·일·공휴일은 색과 「祝」로 구분합니다.
         브라우저 인쇄 대화상자에서 「PDF로 저장」을 고르면 파일로도 남습니다(여백 없음·배율 100%).
       </p>
     </div>
     <div class="card noprint" id="daystat-ctrl">
-      <h2>일별 근태 구분 <span class="muted">年休(有給) · 半休 · 欠勤 · 特休 · 特無 · 遅早/外出(분)</span></h2>
+      <h2>일별 근태 구분 <span class="muted">年休(有給) · 半休 · 欠勤 · 特休 · 特無 · 휴게(分) · 遅早/外出(分)</span></h2>
       <div class="row" style="margin-bottom:8px">
         <label class="row muted" style="gap:6px">직원 <select id="ds-emp" style="width:200px"></select></label>
         <button class="btn small" id="btn-ds-reload">다시 불러오기</button>
@@ -494,7 +506,7 @@
       </div>
       <div style="overflow:auto;max-height:430px">
         <table>
-          <thead><tr><th>日付</th><th>曜</th><th>区分</th><th style="width:120px">근태 구분</th><th style="width:80px">遅早(分)</th><th style="width:80px">外出(分)</th><th>메모</th></tr></thead>
+          <thead><tr><th>日付</th><th>曜</th><th>区分</th><th style="width:120px">근태 구분</th><th style="width:80px">휴게(分)</th><th style="width:80px">遅早(分)</th><th style="width:80px">外出(分)</th><th>메모</th></tr></thead>
           <tbody id="ds-body"></tbody>
         </table>
       </div>
@@ -502,6 +514,8 @@
         바꾸면 <b>바로 저장</b>됩니다(이 브라우저 + 서버 스크립트 속성 <code>dayst:연월</code>). 시트 탭은 늘리지 않아 <b>setup() 재실행 불필요</b>.
         <b>年休·半休·特休</b>는 유급으로 계산되고(<b>半休</b>=0.5일), <b>欠勤·特無</b>는 출근율에서 빠집니다.
         <b>遅早·外出</b>은 관리자가 적은 분을 그대로 합산합니다(시각에서 자동 계산하지 않음).
+        <b>휴게(分)</b>는 그 날만 적용하는 휴게시간입니다 — 비우면 자동(직원 기본 휴게, 6시간 초과 시),
+        <b>0</b>을 적으면 그 날은 차감 없음. 적은 값은 바로 요약표·급여명세서에 반영됩니다.
         요약표의 <b>年休残数</b>는 <b>급여명세서 탭의 '연차 부여일수'</b>에서 뻗니다 — 먼저 넣어 주세요.
       </p>
     </div>
@@ -538,6 +552,7 @@
         <label class="f">입사일 (入社日) <input type="date" id="p-hire"></label>
         <label class="f">고용형태 <select id="p-paytype"><option value="monthly">월급 (정직원)</option><option value="hourly">시급 (파트·알바)</option></select></label>
         <label class="f">주 소정근로일수 <input type="text" id="p-weekdays" inputmode="numeric" placeholder="5"></label>
+        <label class="f">기본 휴게시간 (분 · 기본 60) <input type="text" id="p-break" inputmode="numeric" placeholder="60"></label>
         <label class="f">기본급 (월급 · 엔) <input type="text" id="p-base" inputmode="numeric" placeholder="220000"></label>
         <label class="f">시급 (비우면 기본급에서 계산) <input type="text" id="p-wage" inputmode="numeric" placeholder="자동"></label>
         <label class="f">월 소정근로시간 (시간) <input type="text" id="p-mhours" inputmode="numeric" placeholder="160"></label>
@@ -693,9 +708,11 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       <div class="grid">
         <label class="f">1일 소정근로 (분) <input type="text" id="s-dayminutes" inputmode="numeric" value="480"></label>
         <label class="f">휴게 자동 차감 <select id="s-break">
-          <option value="none">차감 없음 (0분 — 기본)</option>
-          <option value="b45">6시간 초과 → 45분</option>
-          <option value="b60">8시간 초과 → 60분</option>
+          <option value="emp">직원별 기본 (6시간 초과 → 그 직원의 기본 휴게 · 기본)</option>
+          <option value="none">차감 없음 (0분)</option>
+          <option value="b45">6시간 초과 → 45분 (전 직원)</option>
+          <option value="b60">8시간 초과 → 60분 (전 직원)</option>
+          <option value="legal">법정 (6시간 초과 45분 · 8시간 초과 60분)</option>
         </select></label>
         <label class="f">월 60시간 초과 기준 (분) <input type="text" id="s-limit60" inputmode="numeric" value="3600"></label>
       </div>
@@ -704,8 +721,10 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         <span class="muted" id="att-msg"></span>
       </div>
       <p class="note">
-        지윤 님 2026-11 明細 기준: <b>1일 8시간(480분)</b> · <b>유급휴가 1일 = 8시간</b> · <b>1일 8시간 초과 = 소정외(법외)</b>.
-        휴게시간 자동 차감은 보류 중이라 기본이 <b>0분</b>입니다(회사 규정이 휴게를 빼는 방식이면 골라 주세요).
+        <b>기본값은 직원별 기본 휴게(60분)</b>입니다 — 근무 <b>6시간 초과</b>면 그 직원의 기본 휴게를 빼고 실근무를 셉니다.
+        직원별 값은 <b>직원 등록/수정</b>과 <b>급여 기초 설정</b>의 '기본 휴게시간(분)'에서 바꿉니다(문경아 님처럼 30분).
+        <b>6시간 이하</b> 근무는 자동으로 빼지 않으니, 그런 날은 <b>월별 마감표 › 일별 근태 구분</b>의 휴게(분) 칸이나
+        <b>[보정]</b> 창에서 그 날만 적어 주세요(0분도 적을 수 있습니다). 날짜별 보정이 있으면 차감 모드와 상관없이 그 값이 우선입니다.
         이 값은 <b>이 브라우저에만</b> 저장되고, 마감표 요약과 급여명세서 계산에 바로 쓰입니다.
       </p>
     </div>
@@ -791,9 +810,18 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         <button class="btn" id="btn-fix-cancel">취소</button>
         <span class="muted" id="fix-msg"></span>
       </div>
+      <hr style="border:none;border-top:1px solid #e3e8ef;margin:14px 0 10px">
+      <label class="f">휴게시간 보정 (분 · 이 날만) <input type="text" id="fix-break" inputmode="numeric" placeholder="비우면 자동"></label>
+      <div class="row" style="margin-top:4px">
+        <button class="btn" id="btn-fix-break">휴게만 저장</button>
+        <span class="muted" id="fix-break-hint"></span>
+      </div>
       <p class="note" style="margin:4px 0 0">
         적용하면 <b>근무집계</b>의 출근/퇴근·근무시간이 고쳐지고, <b>打刻로그</b>에 보정 기록과 메모가 한 줄 남습니다.
         원래 打刻 줄은 지우지 않으며, 급여 규정(휴게·잔업) 계산은 하지 않습니다.
+      </p>
+      <p class="note" style="margin:4px 0 0">
+        <b>휴게시간</b>은 그 날만 적용됩니다 — <b>0</b>을 넣으면 그 날은 차감 없음, 비우고 [휴게만 저장]하면 자동(직원 기본)으로 돌아갑니다.
       </p>
     </div>
   </div>
@@ -811,14 +839,14 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   <div id="print-root"></div>
 </main>
 
-<script src="lib/qr-tc-core.js?v=1.9.1"></script>
+<script src="lib/qr-tc-core.js?v=1.9.2"></script>
 <script src="lib/qrcode-generator.js"></script>
 <script>
 (function () {
   'use strict';
-  var APP_VERSION = '1.9.1';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
+  var APP_VERSION = '1.9.2';          // admin.html 자체 버전 — 서버 버전은 연결 테스트에서 보인다
   var LSK = { roster: 'qrtc.roster', url: 'qrtc.url', key: 'qrtc.key', company: 'qrtc.company', location: 'qrtc.location', closingDay: 'qrtc.closingDay',
-    dayMinutes: 'qrtc.dayMinutes', breakMode: 'qrtc.breakMode', limit60: 'qrtc.month60Limit', dayStatus: 'qrtc.dayStatus',
+    dayMinutes: 'qrtc.dayMinutes', breakMode: 'qrtc.breakMode', breakModeMig: 'qrtc.breakModeV2', limit60: 'qrtc.month60Limit', dayStatus: 'qrtc.dayStatus',
     payPrefix: 'qrtc.pay.', deptCode: 'qrtc.deptCode', kiosk: 'qrtc.kiosk' };
   var roster = [];
   var editingId = null;
@@ -827,7 +855,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   var closingDay = 0;                        // v1.7: 급여 마감일 — 0=말일, 10/15/20/25
   var todayData = null;
   var fixCtx = null;                         // v1.6: 보정 창에서 고치는 중인 대상
-  var att = { dayMinutes: 480, breakMode: 'none', limit60: 3600 };   // v1.8: 근태 계산 기준
+  var att = { dayMinutes: 480, breakMode: 'emp', limit60: 3600 };   // v1.8: 근태 계산 기준 (v1.9.2: 휴게 기본 = 직원별)
   var localStatuses = {};                    // v1.8: 일별 근태 구분 (이 브라우저 값)
   var payData = null;                        // v1.8: 급여명세서 계산 결과
   var payMonthly = null;                     // v1.8: 급여 탭에서 받은 monthly 응답
@@ -890,9 +918,19 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   }
 
   /* ---------------- v1.8: 근태 계산 기준 ---------------- */
+  /** v1.9.2: 예전 기본값 'none'(차감 없음)을 저장해 둔 브라우저는 한 번만 새 기본값(직원별)으로 옮긴다 */
+  function readBreakModeStored() {
+    var raw = localStorage.getItem(LSK.breakMode);
+    if (!localStorage.getItem(LSK.breakModeMig)) {
+      // 예전에 저장된 '차감 없음(none)'은 새 기본값(직원별 기본)으로 한 번 옮긴다
+      if (raw == null || raw === '' || QRTC.normalizeBreakMode(raw) === 'none') { raw = 'emp'; }
+      try { localStorage.setItem(LSK.breakModeMig, '1'); localStorage.setItem(LSK.breakMode, raw); } catch (e) {}
+    }
+    return raw;
+  }
   function loadAttSettings() {
     att.dayMinutes = QRTC.normalizeDayMinutes(localStorage.getItem(LSK.dayMinutes));
-    att.breakMode = QRTC.normalizeBreakMode(localStorage.getItem(LSK.breakMode));
+    att.breakMode = QRTC.normalizeBreakMode(readBreakModeStored());
     var rawL = localStorage.getItem(LSK.limit60);
     var l = Number(rawL);
     att.limit60 = (rawL != null && rawL !== '' && isFinite(l) && l >= 0) ? Math.round(l) : 3600;
@@ -915,7 +953,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     msg('att-msg', '저장했습니다 — 1일 ' + att.dayMinutes + '분 · 휴게 ' + (QRTC.BREAK_LABEL[att.breakMode] || '') +
       ' · 월 ' + (att.limit60 / 60) + '시간 초과 기준', 'ok');
     if (monthlyData) { renderMonthly(monthlyData); }
-    if (payData) { recalcPay(); }
+    if (payData && payData.emp) { computePay(); }   // v1.9.2: 정의된 계산 함수 사용(예전 recalcPay 는 없던 이름)
   }
 
   /* ---------------- v1.8: 일별 근태 구분 저장소 ---------------- */
@@ -1157,6 +1195,14 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     var n = Number(v);
     return isFinite(n) ? n : 0;
   }
+  /** v1.9.2: 휴게시간 입력 — 빈칸은 기본 60분, 0 은 '차감 없음'으로 그대로 살린다 (0~240) */
+  function breakNumBox(id) {
+    var el = $(id);
+    var v = String(el && el.value || '').replace(/[,　\s]/g, '');
+    if (!v) { return 60; }
+    var n = Math.round(Number(v));
+    return (isFinite(n) && n >= 0 && n <= 240) ? n : 60;
+  }
   function readEmpMetaForm() {
     return {
       hireDate: String($('f-hire') && $('f-hire').value || ''),
@@ -1164,7 +1210,8 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       baseSalary: formNum('f-base'), hourlyWage: formNum('f-wage'),
       monthlyScheduledHours: formNum('f-mhours'),
       commuteNonTax: formNum('f-commnon'), commuteTax: formNum('f-commtax'),
-      weeklyDays: formNum('f-weekdays'), annualLeaveGranted: formNum('f-algrant')
+      weeklyDays: formNum('f-weekdays'), annualLeaveGranted: formNum('f-algrant'),
+      defaultBreakMinutes: breakNumBox('f-break')
     };
   }
   function fillEmpMetaForm(empId) {
@@ -1177,6 +1224,8 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     setV('f-commnon', st.commuteNonTax); setV('f-commtax', st.commuteTax);
     setV('f-weekdays', empId ? st.weeklyDays : '');
     setV('f-algrant', st.annualLeaveGranted);
+    // 휴게시간은 0도 쓸 수 있어 빈칸으로 만들지 않는다 (새 직원은 60)
+    if ($('f-break')) { $('f-break').value = String(st.defaultBreakMinutes == null ? 60 : st.defaultBreakMinutes); }
     renderLeaveHint();
   }
   /** 폼의 입사일·주 소정근로일수로 법정 연차를 미리 보여 준다 */
@@ -1203,7 +1252,8 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     var form = readEmpMetaForm();
     var stored = null;
     try { stored = localStorage.getItem(LSK.payPrefix + String(empId).trim()); } catch (e) { stored = null; }
-    var any = !!(form.hireDate || form.baseSalary || form.hourlyWage || form.commuteNonTax || form.commuteTax || form.annualLeaveGranted);
+    var any = !!(form.hireDate || form.baseSalary || form.hourlyWage || form.commuteNonTax || form.commuteTax || form.annualLeaveGranted ||
+      (form.defaultBreakMinutes !== 60));   // v1.9.2: 휴게시간만 바꾼 직원도 저장한다(60이면 기본값이라 건너뜀)
     if (!any && stored == null) { return; }        // 아무 급여 정보도 안 넣었으면 빈 설정을 만들지 않는다
     var base = paySettingsOf(empId);            // 가산율·공제·연말정산은 기존 값을 그대로 둔다
     base.hireDate = form.hireDate;
@@ -1215,6 +1265,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     base.commuteTax = form.commuteTax;
     base.weeklyDays = form.weeklyDays || 5;
     base.annualLeaveGranted = form.annualLeaveGranted;
+    base.defaultBreakMinutes = QRTC.normalizeBreakMinutes(form.defaultBreakMinutes);   // v1.9.2
     savePaySettingsTo(empId, base);
     pushEmpMeta(empId);
   }
@@ -1361,6 +1412,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         st.monthlyScheduledHours = m.monthlyScheduledHours;
         st.commuteNonTax = m.commuteNonTax; st.commuteTax = m.commuteTax;
         st.weeklyDays = m.weeklyDays;
+        st.defaultBreakMinutes = m.defaultBreakMinutes;   // v1.9.2: 직원별 기본 휴게(분)
         savePaySettingsTo(e.id, st);
         metaSaved++;
       });
@@ -1519,8 +1571,9 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     var v = j && j.version;
     if (!QRTC.needsServerUpdate(v)) { el.style.display = 'none'; el.innerHTML = ''; return false; }
     el.style.display = '';
-    el.innerHTML = '서버(Code.gs) 버전이 <b>' + esc(v || '응답 없음') + '</b> 입니다 — 마감표·보정은 <b>v' + QRTC.SERVER_MIN_VERSION +
-      '</b> 이상이 필요합니다. Apps Script에 새 <b>Code.gs</b>를 붙여넣고 <b>배포 관리 → 새 버전 배포</b>를 해 주세요.';
+    el.innerHTML = '서버(Code.gs) 버전이 <b>' + esc(v || '응답 없음') + '</b> 입니다 — 打刻·마감표는 그대로 돌아가지만 ' +
+      '<b>v' + QRTC.SERVER_MIN_VERSION + '</b>부터 생긴 기능(<b>날짜별 휴게 보정 저장·직원 기본 휴게</b>)은 서버에 남지 않습니다. ' +
+      'Apps Script에 새 <b>Code.gs</b>를 붙여넣고 <b>배포 관리 → 새 버전 배포</b>를 해 주세요(시트·setup()은 그대로).';
     return true;
   }
 
@@ -1661,16 +1714,16 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     if (!sel.value && all.length) { sel.value = all[0].id; }
     dsEmpId = String(sel.value || '');
     if (!monthlyData) {
-      body.innerHTML = '<tr><td colspan="7" class="muted">먼저 [불러오기]로 마감표를 만드세요.</td></tr>';
+      body.innerHTML = '<tr><td colspan="8" class="muted">먼저 [불러오기]로 마감표를 만드세요.</td></tr>';
       return;
     }
     if (!dsEmpId) {
-      body.innerHTML = '<tr><td colspan="7" class="muted">직원을 고르세요.</td></tr>';
+      body.innerHTML = '<tr><td colspan="8" class="muted">직원을 고르세요.</td></tr>';
       return;
     }
     var cd = QRTC.normalizeClosingDay(monthlyData.closingDay != null ? monthlyData.closingDay : currentClosingDay());
     var per = QRTC.closingPeriod(monthlyData.month, cd);
-    if (!per) { body.innerHTML = '<tr><td colspan="7" class="muted">연월을 확인하세요.</td></tr>'; return; }
+    if (!per) { body.innerHTML = '<tr><td colspan="8" class="muted">연월을 확인하세요.</td></tr>'; return; }
     var statuses = statusMapFor(monthlyData && monthlyData.dayStatuses);
     var opts = QRTC.DAY_STATUSES.map(function (st) {
       return '<option value="' + esc(st) + '">' + esc(st || '기록대로') + '</option>';
@@ -1685,12 +1738,13 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         '<td>' + esc(d.weekdayJa) + '</td>' +
         '<td>' + esc(d.label) + '</td>' +
         '<td><select data-f="status">' + opts + '</select></td>' +
+        '<td><input type="text" inputmode="numeric" data-f="break" value="' + (rec.breakMinutes == null ? '' : rec.breakMinutes) + '" title="이 날만 적용할 휴게시간(분) — 비우면 자동"></td>' +
         '<td><input type="text" inputmode="numeric" data-f="late" value="' + (rec.lateEarlyMin ? rec.lateEarlyMin : '') + '"></td>' +
         '<td><input type="text" inputmode="numeric" data-f="outing" value="' + (rec.outingMin ? rec.outingMin : '') + '"></td>' +
         '<td><input type="text" data-f="memo" value="' + esc(rec.memo) + '" maxlength="60"></td>' +
         '</tr>';
     }).join('');
-    body.innerHTML = html || '<tr><td colspan="7" class="muted">기간을 확인하세요.</td></tr>';
+    body.innerHTML = html || '<tr><td colspan="8" class="muted">기간을 확인하세요.</td></tr>';
     // 현재 값 반영
     Array.prototype.forEach.call(body.querySelectorAll('select[data-f="status"]'), function (s2) {
       var date = s2.closest('tr').getAttribute('data-date');
@@ -1703,7 +1757,8 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     if (!tr || !dsEmpId) { return; }
     var date = tr.getAttribute('data-date');
     var pick = function (f) { var n = tr.querySelector('[data-f="' + f + '"]'); return n ? n.value : ''; };
-    var rec = QRTC.normalizeDayRecord({ status: pick('status'), lateEarlyMin: pick('late'), outingMin: pick('outing'), memo: pick('memo') });
+    var rec = QRTC.normalizeDayRecord({ status: pick('status'), lateEarlyMin: pick('late'), outingMin: pick('outing'),
+      breakMinutes: pick('break'), memo: pick('memo') });
     var key = QRTC.dayKey(dsEmpId, date);
     if (!key) { return; }
     if (QRTC.isBlankDayRecord(rec)) { delete localStatuses[key]; } else { localStatuses[key] = rec; }
@@ -1716,17 +1771,18 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     }
     if (payData) { renderPayDoc(); }
     var k = apiKey();
+    var breakText = (rec.breakMinutes == null) ? '' : (' · 휴게 ' + rec.breakMinutes + '분');
     if (!k) {
-      msg('ds-msg', date + ' ' + (rec.status || '기록대로') + ' — 이 브라우저에만 저장(관리자 키를 넣으면 서버에도 저장)', '');
+      msg('ds-msg', date + ' ' + (rec.status || '기록대로') + breakText + ' — 이 브라우저에만 저장(관리자 키를 넣으면 서버에도 저장)', '');
       return;
     }
     msg('ds-msg', '저장 중…');
     apiPost({ action: 'setDayStatus', key: k, empId: dsEmpId, date: date, status: rec.status,
-      lateEarlyMin: rec.lateEarlyMin, outingMin: rec.outingMin, memo: rec.memo })
+      lateEarlyMin: rec.lateEarlyMin, outingMin: rec.outingMin, breakMinutes: rec.breakMinutes, memo: rec.memo })
       .then(function (j) {
         checkServerVersion(j);
         if (!j || !j.ok) { msg('ds-msg', '저장 실패: ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
-        msg('ds-msg', date + ' ' + (rec.status || '기록대로') + ' 저장', 'ok');
+        msg('ds-msg', date + ' ' + (rec.status || '기록대로') + breakText + ' 저장', 'ok');
       })
       .catch(function (e) { msg('ds-msg', '서버 저장 실패(이 브라우저에는 저장됨): ' + (e && e.message ? e.message : e), 'bad'); });
   }
@@ -1756,10 +1812,19 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       closingDay: cd,
       dayMinutes: att.dayMinutes,
       breakMode: att.breakMode,
+      breakMinutes: empBreakOf((emp && emp.id) || ''),
       month60LimitMin: att.limit60,
       annualLeaveGranted: annualLeaveGrantedOf((emp && emp.id) || ''),
       statuses: statusMapFor(monthlyData && monthlyData.dayStatuses)
     });
+  }
+
+  /** v1.9.2: 인쇄 각주용 휴게 규칙 (일본어) — 직원별 기본이면 그 직원의 분을 적는다 */
+  function breakRuleText(empId) {
+    var m = att.breakMode;
+    if (m === 'emp') { return '従業員別 ' + empBreakOf(empId) + '分（6時間超）'; }
+    if (m === 'none') { return 'なし（0分）'; }
+    return (QRTC.BREAK_LABEL_JA || {})[m] || '';
   }
 
   /** 한 사람분 月次出勤簿 (A4) — v1.6: 회사명·거점·이상 배지·[보정] / v1.7: 마감 기간·深夜 / v1.8: 勤怠集計表·勤怠 열 */
@@ -1787,6 +1852,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       var extra = [];
       if (rec.lateEarlyMin) { extra.push('遅早 ' + rec.lateEarlyMin + '分'); }
       if (rec.outingMin) { extra.push('外出 ' + rec.outingMin + '分'); }
+      if (rec.breakMinutes != null) { extra.push('休憩 ' + rec.breakMinutes + '分(보정)'); }
       if (rec.memo) { extra.push(rec.memo); }
       var noteText = rest;
       extra.forEach(function (x) { noteText = noteText ? (noteText + ' / ' + x) : x; });
@@ -1836,7 +1902,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       '</tbody></table>' +
       // 각주는 서명란보다 위에 — 서명란이 페이지 아래(margin-top:auto)로 밀려도 각주가 다음 장으로 넘어가지 않는다
       '<p class="doc-note">※ QR 打刻記録（出勤・退勤・勤務時間・深夜）と勤怠区分（年休・欠勤など）をもとに作成。' +
-      '所定 ' + att.dayMinutes + '分/日（' + (att.dayMinutes / 60) + '時間）・休憩自動控除 ' + esc((QRTC.BREAK_LABEL_JA || QRTC.BREAK_LABEL || {})[att.breakMode] || '') +
+      '所定 ' + att.dayMinutes + '分/日（' + (att.dayMinutes / 60) + '時間）・休憩自動控除 ' + esc(breakRuleText(empId)) +
       '・月 ' + (att.limit60 / 60) + '時間超を 月60H超時 として数えています（割増率は含みません）。' +
       '深夜は 22:00～翌05:00 の時間帯分のみ。休憩・残業代・有給の単価は給与明細書で計算します。</p>' +
       '<div class="sign">' +
@@ -1923,6 +1989,10 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     $('fix-time').value = (date || QRTC.formatJstDateTime(new Date()).slice(0, 10)) +
       'T' + ($('fix-kind').value === '출근' ? '09:00' : '18:00');
     $('fix-memo').value = '';
+    // v1.9.2: 그 날의 휴게 보정값(있으면)과 자동값을 먼저 보여 준다
+    var rec = date ? dayRecordFor(empId, date) : QRTC.blankDayRecord();
+    if ($('fix-break')) { $('fix-break').value = (rec.breakMinutes == null ? '' : String(rec.breakMinutes)); }
+    msg('fix-break-hint', date ? autoBreakText(empId) : '날짜가 없어 휴게는 저장할 수 없습니다.');
     msg('fix-msg', '');
     $('fix-bg').classList.remove('hidden');
     setTimeout(function () { try { $('fix-time').focus(); } catch (e) {} }, 50);
@@ -1931,6 +2001,56 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   function closeFix() {
     $('fix-bg').classList.add('hidden');
     fixCtx = null;
+  }
+
+  /* ---------------- v1.9.2: 날짜별 휴게시간 보정 ---------------- */
+  /** 그 직원·그 날의 근태 기록 (이 브라우저 값 + 마감표를 불러왔으면 서버 값도) */
+  function dayRecordFor(empId, date) {
+    return QRTC.dayStatusOf(statusMapFor(monthlyData && monthlyData.dayStatuses), empId, date);
+  }
+  /** 지금 설정에서 자동으로 빠지는 휴게 — [보정] 창 안내 문구 */
+  function autoBreakText(empId) {
+    var m = att.breakMode;
+    if (m === 'emp') { return '자동: 직원 기본 ' + empBreakOf(empId) + '분 (6시간 초과 시)'; }
+    if (m === 'none') { return '자동: 차감 없음 (0분)'; }
+    return '자동: ' + ((QRTC.BREAK_LABEL || {})[m] || '');
+  }
+  /** [보정] 창의 [휴게만 저장] — 그 날만 적용. 빈칸 = 자동, 0 = 차감 없음 */
+  function submitFixBreak() {
+    if (!fixCtx) { return; }
+    var empId = fixCtx.empId, date = String(fixCtx.date || '');
+    if (!date) { msg('fix-break-hint', '날짜가 없어 휴게를 저장할 수 없습니다.', 'bad'); return; }
+    var raw = String(($('fix-break') && $('fix-break').value) || '').replace(/[,　\s]/g, '');
+    var prev = dayRecordFor(empId, date);
+    var norm = QRTC.normalizeDayRecord({ status: prev.status, lateEarlyMin: prev.lateEarlyMin, outingMin: prev.outingMin,
+      memo: prev.memo, breakMinutes: raw === '' ? null : raw });
+    if (raw !== '' && norm.breakMinutes == null) {
+      msg('fix-break-hint', '휴게시간은 0~1440 사이 숫자(분)로 넣어 주세요. 비우면 자동입니다.', 'bad'); return;
+    }
+    var key = QRTC.dayKey(empId, date);
+    if (!key) { return; }
+    var blank = QRTC.isBlankDayRecord(norm);
+    if (blank) { delete localStatuses[key]; } else { localStatuses[key] = norm; }
+    persistLocalStatuses();
+    renderTable();
+    if (monthlyData) {
+      monthlyData.dayStatuses = monthlyData.dayStatuses || {};
+      if (blank) { delete monthlyData.dayStatuses[key]; } else { monthlyData.dayStatuses[key] = norm; }
+      renderMonthlyDocs(monthlyData);
+    }
+    if (payData && payData.emp) { computePay(); }
+    $('fix-break').value = (norm.breakMinutes == null ? '' : String(norm.breakMinutes));
+    var shown = (norm.breakMinutes == null) ? '자동' : (norm.breakMinutes + '분');
+    var k = apiKey();
+    if (!k) { msg('fix-break-hint', date + ' 휴게 ' + shown + ' — 이 브라우저에만 저장(관리자 키를 넣으면 서버에도 저장)', ''); return; }
+    apiPost({ action: 'setDayStatus', key: k, empId: empId, date: date, status: norm.status,
+      lateEarlyMin: norm.lateEarlyMin, outingMin: norm.outingMin, breakMinutes: norm.breakMinutes, memo: norm.memo })
+      .then(function (j) {
+        checkServerVersion(j);
+        if (!j || !j.ok) { msg('fix-break-hint', '서버 저장 실패(이 브라우저에는 저장됨): ' + ((j && (j.message || j.code)) || '알 수 없음'), 'bad'); return; }
+        msg('fix-break-hint', date + ' 휴게 ' + shown + ' 저장', 'ok');
+      })
+      .catch(function (e) { msg('fix-break-hint', '서버 저장 실패(이 브라우저에는 저장됨): ' + (e && e.message ? e.message : e), 'bad'); });
   }
 
   /** 구분이 바뀌면 기본 시각도 바꿔 준다 (관리자가 직접 고칠 수 있음) */
@@ -1977,6 +2097,8 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     try { raw = JSON.parse(localStorage.getItem(LSK.payPrefix + String(empId || '').trim()) || 'null'); } catch (e) { raw = null; }
     return QRTC.normalizePaySettings(raw || {});
   }
+  /** v1.9.2: 그 직원의 기본 휴게시간(분) — 비어 있으면 60 */
+  function empBreakOf(empId) { return QRTC.normalizeBreakMinutes(paySettingsOf(empId).defaultBreakMinutes); }
   function savePaySettingsTo(empId, obj) {
     try { localStorage.setItem(LSK.payPrefix + String(empId || '').trim(), JSON.stringify(QRTC.normalizePaySettings(obj))); } catch (e) {}
   }
@@ -1995,6 +2117,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       weeklyDays: numBox('p-weekdays') || 5,
       baseSalary: numBox('p-base'), hourlyWage: numBox('p-wage'), monthlyScheduledHours: numBox('p-mhours'),
       commuteNonTax: numBox('p-commnon'), commuteTax: numBox('p-commtax'), annualLeaveGranted: numBox('p-algrant'),
+      defaultBreakMinutes: breakNumBox('p-break'),
       empCode: String(($('p-empcode') && $('p-empcode').value) || '').trim(),
       rates: { overtime: numBox('p-r-ot'), over60: numBox('p-r-60'), night: numBox('p-r-night'), holiday: numBox('p-r-hol') },
       others: [
@@ -2014,6 +2137,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     setV('p-hire', st.hireDate || '');
     if ($('p-paytype')) { $('p-paytype').value = st.payType || 'monthly'; }
     setV('p-weekdays', st.weeklyDays || 5);
+    if ($('p-break')) { $('p-break').value = String(st.defaultBreakMinutes == null ? 60 : st.defaultBreakMinutes); }
     setV('p-base', st.baseSalary || ''); setV('p-wage', st.hourlyWage || '');
     setV('p-mhours', st.monthlyScheduledHours || 160);
     setV('p-commnon', st.commuteNonTax || ''); setV('p-commtax', st.commuteTax || '');
@@ -2082,6 +2206,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
     var per = QRTC.closingPeriod(payData.month, payData.cd);
     payData.sum = QRTC.attendanceSummary(payData.month, payData.emp, {
       closingDay: payData.cd, dayMinutes: att.dayMinutes, breakMode: att.breakMode,
+      breakMinutes: empBreakOf(empId),
       month60LimitMin: att.limit60, annualLeaveGranted: annualLeaveGrantedOf(empId), statuses: statuses
     });
     payData.pay = QRTC.payrollFromSummary(payData.sum, set, {
@@ -2168,6 +2293,8 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
       { label: '出勤日数', text: QRTC.daysText(a.attendanceDays) },
       { label: '年休日数', text: QRTC.daysText(a.paidLeaveDays) },
       { label: '所定時間', text: QRTC.hmColon(a.scheduledMinutes) },
+      { label: '打刻時間', text: QRTC.hmColon(a.workedMinutes || 0) },
+      { label: '休憩時間', text: QRTC.hmColon(a.breakMinutes || 0) },
       { label: '有給時間', text: QRTC.hmColon(a.paidLeaveMinutes) },
       { label: '所定外(法定外)勤務', text: QRTC.hmColon(a.overtimeMinutes) },
       { label: '深夜勤務', text: QRTC.hmColon(a.nightMinutes) },
@@ -2207,8 +2334,8 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
         { label: '送金支給額', text: yen(p.transferPay) },
         { label: '現金支給額', text: yen(p.cashPay) }
       ]) +
-      '<p class="p-note">※ QR 打刻記録と勤怠区分から自動計算（1日所定 ' + att.dayMinutes + '分・休憩自動控除 ' +
-      esc((QRTC.BREAK_LABEL_JA || QRTC.BREAK_LABEL || {})[att.breakMode] || '') + '）。法外残業 ' + (p.settings.rates.overtime) + '倍・月60H超 ' +
+      '<p class="p-note">※ QR 打刻記録と勤怠区分から自動計算（1日所定 ' + att.dayMinutes + '分・休憩 ' +
+      esc(breakRuleText(p.empId)) + '）。法外残業 ' + (p.settings.rates.overtime) + '倍・月60H超 ' +
       (p.settings.rates.over60) + '倍・深夜 ' + (p.settings.rates.night) + '倍・休日 ' + (p.settings.rates.holiday) +
       '倍。健康保険・年金・雇用保険・所得税は会社の実際の金額を入力した値です（自動計算なし）。</p>' +
       '<div class="p-sign"><div class="box">受取人 署名</div><div class="box">支給責任者 署名</div></div>';
@@ -2420,6 +2547,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   $('btn-lock-month').addEventListener('click', function () { setMonthLock(true); });
   $('btn-unlock-month').addEventListener('click', function () { setMonthLock(false); });
   $('btn-fix-ok').addEventListener('click', submitFix);
+  if ($('btn-fix-break')) { $('btn-fix-break').addEventListener('click', submitFixBreak); }
   $('btn-fix-cancel').addEventListener('click', closeFix);
   $('fix-kind').addEventListener('change', fixKindChanged);
   $('fix-bg').addEventListener('click', function (ev) { if (ev.target === $('fix-bg')) { closeFix(); } });
@@ -2515,7 +2643,7 @@ E001,山田 太郎,yamada@example.com,1234"></textarea>
   function init() {
     load();
     if (!(window.QRTC && QRTC.hasStrongRandom())) { $('weak-warn').style.display = ''; }
-    if ($('ver-chip')) { $('ver-chip').textContent = 'v' + APP_VERSION + ' · 시급 기본급 수정'; }
+    if ($('ver-chip')) { $('ver-chip').textContent = 'v' + APP_VERSION + ' · 휴게시간'; }
     if ($('m-month') && !$('m-month').value) { $('m-month').value = QRTC.currentMonthJst(); }
     renderClosingSelects();
     monthEmpOptions(roster);

@@ -1,6 +1,6 @@
 /**
  * ============================================================
- *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.9.0
+ *  QR 출퇴근 (타임클록) — Google Apps Script 백엔드  v1.9.2
  * ============================================================
  *  구성
  *   - Google 스프레드시트: 탭 "직원" / "打刻로그" / "근무집계" / "직원별 합계" / "월별 합계" / "연도별 합계"
@@ -13,6 +13,15 @@
  *   3) 편집기에서 setup() 한 번 실행 → 탭·머리글·샘플 5명·서식 준비
  *   4) (권장) 스크립트 속성 ADMIN_KEY 에 관리자용 임의 문자열 저장
  *   5) 배포 > 새 배포 > 웹앱 > 실행: 나 / 액세스: 모든 사용자 → /exec URL 복사
+ *
+ *  v1.9.2 변경 (2026-12-17 지윤 님 요청: 휴게시간 — 기본 1시간 · 직원별 · 관리자 보정)
+ *   1. 일별 근태 구분(dayst:<YYYY-MM>)에 breakMinutes(휴게 보정 분)를 같이 저장한다.
+ *      action=setDayStatus body 에 breakMinutes 를 넣고, null/빈값이면 '자동'(직원 기본 휴게로 계산).
+ *      0 은 '그 날은 휴게 차감 없음'이라는 뜻이라 빈값과 구분한다. 기존 문자열만 있던 기록은 그대로 읽힌다.
+ *   2. 직원별 급여 조건(empmeta)에 defaultBreakMinutes(기본 60, 0~240분)를 더한다.
+ *      실제 차감(6시간 초과 시 직원 기본 휴게 · 날짜별 보정 우선)은 화면(qr-tc-core.js)이 계산한다.
+ *   3. CFG.BREAK_MODE 기본값을 'emp'(직원별 기본 휴게)로, CFG.BREAK_MINUTES(60) 를 추가했다.
+ *   4. 시트 구조(6탭)·setup() 재실행 불필요. admin.html 은 v1.9.2 부터 이 버전이 필요하다(휴게 보정 전송).
  *
  *  v1.9.0 변경 (지윤 님 요청: 직원별 급여 조건 · 법정 연차 · 단말 보안)
  *   1. 직원별 급여 조건 — 스크립트 속성 empmeta = {"E001":{"hireDate":"2020-04-01", …}}
@@ -167,11 +176,12 @@ var CFG = {
   NIGHT_START_HOUR: 22,            // v1.7: 심야(深夜) 시작 — 22:00
   NIGHT_END_HOUR: 5,               // v1.7: 심야 끝 — 다음날 05:00
   WORK_MINUTES_PER_DAY: 480,       // v1.8: 1일 소정근로 8시간 — 근태 요약·급여명세서 기준
-  BREAK_MODE: 'none',              // v1.8: 휴게 자동 차감 — 'none'(0분) 'b45'(6시간초과 45분) 'b60'(8시간초과 60분)
+  BREAK_MODE: 'emp',               // v1.9.2: 휴게 자동 차감 — 'emp'(직원별 기본·기본값) 'none' 'b45' 'b60' 'legal'
+  BREAK_MINUTES: 60,               // v1.9.2: 직원별 기본 휴게가 비었을 때 쓰는 기본값(분) — 6시간 초과 근무에 뺌
   MONTH60_LIMIT_MIN: 3600,         // v1.8: 월 잔업 60시간 초과 기준(분) — 月60H超時
   ADMIN_KEY: '',                   // 비우면 "스크립트 속성 ADMIN_KEY"를 본다
   KIOSK_KEY: '',                   // v1.9: 비우면 "스크립트 속성 KIOSK_KEY". 설정하면 action=punch 에 kioskKey 가 필요
-  VERSION: '1.9.0'
+  VERSION: '1.9.2'
 };
 
 var EMPLOYEE_HEADER = ['사번', '이름', '이메일', 'PIN', 'QR토큰', '사용여부'];
@@ -1718,8 +1728,12 @@ function normalizeDayStatus_(v) {
   return DAY_STATUS_ALIAS_[s] || '';
 }
 
-/** 근태 구분 한 줄 — { status, lateEarlyMin, outingMin, memo } */
+/** 근태 구분 한 줄 — { status, lateEarlyMin, outingMin, breakMinutes, memo }
+ *  breakMinutes: v1.9.2 — 그 날만 적용할 휴게시간(분). null = 자동(직원 기본 휴게). 0 = 그 날은 차감 없음.
+ */
 function normalizeDayRecord_(o) {
+  // v1.9.2: 아주 옛 값이 문자열('年休')로만 저장돼 있어도 받아 준다
+  if (typeof o === 'string') { o = { status: o }; }
   o = o || {};
   var le = Math.round(Number(o.lateEarlyMin));
   if (!isFinite(le) || le < 0) { le = 0; }
@@ -1731,12 +1745,29 @@ function normalizeDayRecord_(o) {
     status: normalizeDayStatus_(o.status),
     lateEarlyMin: le,
     outingMin: out,
+    breakMinutes: normalizeBreakOverride_(o.breakMinutes),
     memo: String(o.memo == null ? '' : o.memo).replace(/[\r\n|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60)
   };
 }
 
+/** 날짜별 휴게 보정값 — 숫자면 그 값(0 포함), 빈값·음수·글자는 null(= 자동). 0~1440분 */
+function normalizeBreakOverride_(v) {
+  if (v == null || String(v).trim() === '') { return null; }
+  var n = Math.round(Number(v));
+  if (!isFinite(n) || n < 0) { return null; }
+  return n > 1440 ? 1440 : n;
+}
+
+/** 직원별 기본 휴게시간(분) — 0~240, 비었거나 이상하면 60 */
+function normalizeBreakMinutes_(v) {
+  if (v == null || String(v).trim() === '') { return 60; }
+  var n = Math.round(Number(v));
+  if (!isFinite(n) || n < 0 || n > 240) { return 60; }
+  return n;
+}
+
 function isBlankDayRecord_(r) {
-  return !r || (!r.status && !r.lateEarlyMin && !r.outingMin && !r.memo);
+  return !r || (!r.status && !r.lateEarlyMin && !r.outingMin && !r.memo && r.breakMinutes == null);
 }
 
 /** 'YYYY-MM-DD' → {y,m,d} (없는 날짜면 null) — 순수 */
@@ -1902,8 +1933,9 @@ function dayStatusApi_(p) {
 /**
  * action=setDayStatus : 하루 근태 구분 저장 (관리자 키 · POST)
  *   body { action:'setDayStatus', key, empId:'E001', date:'2026-12-15',
- *          status:'年休'|'半休'|'欠勤'|'特休'|'特無'|'出勤'|'', lateEarlyMin, outingMin, memo }
+ *          status:'年休'|'半休'|'欠勤'|'特休'|'特無'|'出勤'|'', lateEarlyMin, outingMin, breakMinutes, memo }
  *   status '' + 분·메모 없음 = 그 날 기록 지우기('기록대로').
+ *   breakMinutes 는 그 날만 적용할 휴게시간(분) — 빈값/null 이면 '자동'(직원 기본), 0 은 '차감 없음'.
  */
 function setDayStatusApi_(p) {
   var need = adminKey_();
@@ -1920,20 +1952,22 @@ function setDayStatusApi_(p) {
     status: status,
     lateEarlyMin: p && p.lateEarlyMin,
     outingMin: p && p.outingMin,
+    breakMinutes: p && p.breakMinutes,
     memo: p && p.memo
   });
   if (!w.ok) { return fail_(w.code || 'SAVE_FAILED', '근태 구분을 저장하지 못했습니다.'); }
+  var breakText = (w.record.breakMinutes == null) ? '' : (' · 휴게 ' + w.record.breakMinutes + '분');
   return {
     ok: true, code: 'OK', version: CFG.VERSION,
     empId: empId, date: date, dayStatus: w.record, cleared: isBlankDayRecord_(w.record),
-    message: '근태 구분을 저장했습니다 — ' + date + ' ' + (w.record.status || '기록대로')
+    message: '근태 구분을 저장했습니다 — ' + date + ' ' + (w.record.status || '기록대로') + breakText
   };
 }
 
 /* ------------------------------------------------------------------
  * v1.9 — 직원별 급여 조건(給与条件) — 스크립트 속성 empmeta
  *   empmeta = { "E001": { hireDate, payType, baseSalary, hourlyWage,
- *                          monthlyScheduledHours, commuteNonTax, commuteTax, weeklyDays }, … }
+ *                          monthlyScheduledHours, commuteNonTax, commuteTax, weeklyDays, defaultBreakMinutes }, … }
  *   시트 탭을 늘리 지 않는다(6탭 구조·setup() 재실행 불필요).
  *   급여명세서·법정 연차 계산은 화면(admin.html · qr-tc-core.js)이 이 값으로 한다.
  * ------------------------------------------------------------------ */
@@ -1973,7 +2007,8 @@ function normalizeEmpMeta_(o) {
     monthlyScheduledHours: hours,
     commuteNonTax: money0_(o.commuteNonTax),
     commuteTax: money0_(o.commuteTax),
-    weeklyDays: wd
+    weeklyDays: wd,
+    defaultBreakMinutes: normalizeBreakMinutes_(o.defaultBreakMinutes)   // v1.9.2: 직원별 기본 휴게(0~240분)
   };
 }
 
@@ -2853,9 +2888,9 @@ function selfTest() {
   var lines = [];
   var t = function (name, cond) { lines.push((cond ? 'OK   ' : 'FAIL ') + name); };
 
-  t('설정: 버전 1.9.0', CFG.VERSION === '1.9.0');
+  t('설정: 버전 1.9.2', CFG.VERSION === '1.9.2');
   t('설정: 1일 소정근로 480분', CFG.WORK_MINUTES_PER_DAY === 480);
-  t('설정: 휴게 자동 차감 없음(기본)', CFG.BREAK_MODE === 'none');
+  t('설정: 휴게 자동 차감 기본 = 직원별(emp)·60분', CFG.BREAK_MODE === 'emp' && CFG.BREAK_MINUTES === 60);
   t('설정: 월 60시간 초과 기준(3600분)', CFG.MONTH60_LIMIT_MIN === 3600);
   t('설정: 직전 타각 취소 창 60초', CFG.UNDO_WINDOW_SEC === 60);
   t('설정: 심야 22:00~05:00', CFG.NIGHT_START_HOUR === 22 && CFG.NIGHT_END_HOUR === 5);
